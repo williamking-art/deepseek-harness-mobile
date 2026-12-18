@@ -7,12 +7,17 @@
 /// 4. **查不到 ≠ 已是最新**：`error` 留在结论上，`label` 说"查不到最新版本"。
 library;
 
+import 'dart:convert';
+
 import 'package:dsh_mobile/core/app_update.dart';
 import 'package:dsh_mobile/core/connection.dart';
 import 'package:dsh_mobile/core/job.dart';
 import 'package:dsh_mobile/core/sync_client.dart';
 import 'package:dsh_mobile/data/app_model.dart';
+import 'package:dsh_mobile/platform/update_checker.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import 'fake_sync_client.dart';
 
@@ -128,6 +133,66 @@ void main() {
       addTearDown(app.dispose);
       await app.checkAppUpdate();
       expect(app.appUpdate, isNull);
+    });
+  });
+
+  group('自定义更新镜像边界（不回退 GitHub）', () {
+    test('自定义地址返回非 200（如 502）直接抛错，不回退请求 GitHub', () async {
+      final requestedUrls = <String>[];
+      final client = MockClient((req) async {
+        requestedUrls.add(req.url.toString());
+        return http.Response('bad gateway', 502);
+      });
+
+      await expectLater(
+        () => fetchLatestAppUpdate(
+          client: client,
+          versionEndpoint: 'https://mirror.invalid/version/app.json',
+        ),
+        throwsException,
+      );
+      expect(requestedUrls, <String>['https://mirror.invalid/version/app.json']);
+    });
+
+    test('自定义地址返回缺 version 的 JSON 直接抛 FormatException', () async {
+      final requestedUrls = <String>[];
+      final client = MockClient((req) async {
+        requestedUrls.add(req.url.toString());
+        return http.Response(jsonEncode({'ok': true}), 200);
+      });
+
+      await expectLater(
+        () => fetchLatestAppUpdate(
+          client: client,
+          versionEndpoint: 'https://mirror.invalid/version/app.json',
+        ),
+        throwsFormatException,
+      );
+      expect(requestedUrls, <String>['https://mirror.invalid/version/app.json']);
+    });
+
+    test('自定义地址返回正常清单时解析 version/url/changelog', () async {
+      final client = MockClient(
+        (_) async => http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'version': 'v0.2.13',
+              'url': 'https://mirror.invalid/app.apk',
+              'changelog': '修复若干问题',
+            }),
+          ),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        ),
+      );
+
+      final info = await fetchLatestAppUpdate(
+        client: client,
+        versionEndpoint: 'https://mirror.invalid/version/app.json',
+      );
+      expect(info?.version, '0.2.13');
+      expect(info?.url, 'https://mirror.invalid/app.apk');
+      expect(info?.changelog, '修复若干问题');
     });
   });
 }

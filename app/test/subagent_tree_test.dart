@@ -227,6 +227,7 @@ void main() {
 
     testWidgets('在跑的行：时长每秒长一格（1 秒定时器真的在走）', (tester) async {
       var now = 1000000;
+      var reads = 0;
       final row = _row('child-1', label: '跑着的');
       final node = SubagentNode(
         row: row,
@@ -243,7 +244,10 @@ void main() {
             'root': SubagentCatalog.ready([row]),
           },
           nodes: {'child-1': node},
-          clock: () => now,
+          clock: () {
+            reads++;
+            return now;
+          },
         ),
       );
       expect(find.textContaining('· 5秒'), findsOneWidget);
@@ -251,6 +255,16 @@ void main() {
       now += 1000;
       await tester.pump(const Duration(seconds: 1));
       expect(find.textContaining('· 6秒'), findsOneWidget, reason: '在跑的时长要跟着秒走');
+      final before = reads;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      now += 30000;
+      await tester.pump(const Duration(seconds: 30));
+      expect(reads, before, reason: '后台不刷新用时');
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(reads, before + 1);
+      expect(find.textContaining('· 36秒'), findsOneWidget);
     });
   });
 

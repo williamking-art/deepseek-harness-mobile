@@ -167,6 +167,8 @@ class MessageItem extends ChatItem {
     this.trigger = false,
     this.systemIcon,
     this.usage,
+    this.pending = false,
+    this.queued = false,
   });
 
   final MessageRole role;
@@ -231,6 +233,12 @@ class MessageItem extends ChatItem {
   /// 一个 turn 里可能有多步，每步一条 `assistant/message` —— 所以 turn 的
   /// 用量是**这些值相加**（`TurnProcessItem.usage`），不是取最后一条。
   final TurnTokenUsage? usage;
+
+  /// 本地乐观发送中（尚未收到电脑侧落盘确认）。
+  final bool pending;
+
+  /// 是否处于运行中排队等待态。
+  final bool queued;
 }
 
 /// 一步"只有思考、没有正文"的助手消息（`assistant/message` 的 content 里只有
@@ -507,6 +515,7 @@ class TurnProcessItem extends ChatItem {
     this.stopped = false,
     this.usage,
     this.copyText = '',
+    this.running = false,
   });
 
   /// 该轮带回复的助手消息条数。
@@ -527,6 +536,9 @@ class TurnProcessItem extends ChatItem {
 
   /// 这一轮是被中止/中断的（`aborted` / `interrupted`）。
   final bool stopped;
+
+  /// 运行中的合成过程折叠行（尚未收到 `turn/end`）。
+  final bool running;
 
   /// 这一轮的 token 用量（该轮内各条 `assistant/message.usage` 相加）。
   ///
@@ -1091,16 +1103,19 @@ String connectionLabel(ConnectionStateView state) => switch (state) {
   ConnectionStateView.busy => '未连接 · 电脑被占用',
 };
 
+const connectionHintAfter = Duration(seconds: 2);
+const slowConnectionHintAfter = Duration(seconds: 8);
+
 /// 拨号阶段的提示文案（方案决策 7 的时序：2 s 出阶段、8 s 说"网络很慢"）。
 ///
 /// **判据只有时间**（[elapsed] 是这一轮拨了多久），15 s 的硬上限不在这里 ——
 /// 那个在 `core/endpoint_transport.dart`（到点抛失败），这里只负责"说到哪一句"。
 /// 返回 `null` = 还没到该说话的时点（前 2 秒什么都不说，别一上来就报"慢"）。
 String? connectionHintAt(Duration elapsed) {
-  if (elapsed >= const Duration(seconds: 8)) {
+  if (elapsed >= slowConnectionHintAfter) {
     return '网络很慢，仍在尝试…（最长 15 秒）';
   }
-  if (elapsed >= const Duration(seconds: 2)) return '正在连接…';
+  if (elapsed >= connectionHintAfter) return '正在连接…';
   return null;
 }
 

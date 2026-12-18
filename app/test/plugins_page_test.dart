@@ -508,13 +508,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 行 a 属于那个包 ⇒ 在包卡片里（包名在上面）；行 b 没有归属 ⇒ 单独一段。
-      expect(find.text('其他插件'), findsOneWidget);
+      // 行 a 属于那个包 ⇒ 在包卡片里（包名在上面）；行 b 没有归属 ⇒ 默认收起在「内置 / 其他插件（1）」。
+      expect(find.text('内置 / 其他插件（1）'), findsOneWidget);
+      expect(find.text('只能在电脑上改'), findsNothing, reason: '默认收起，不刷屏');
       expect(
         tester.getTopLeft(find.text('Bash 工具')).dy,
         greaterThan(tester.getTopLeft(find.text('dsh-tool-bash')).dy),
         reason: '插件行在它所属的包下面',
       );
+      await tester.tap(find.text('内置 / 其他插件（1）'));
+      await tester.pumpAndSettle();
       expect(find.text('只能在电脑上改'), findsOneWidget);
     });
 
@@ -548,13 +551,139 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // entry-b 被挂进包里，entry-a（moduleName 相同）留在「其他插件」。
-      expect(find.text('其他插件'), findsOneWidget);
+      // entry-b 被挂进包里，entry-a（moduleName 相同）默认收起在「内置 / 其他插件（1）」。
+      expect(find.text('内置 / 其他插件（1）'), findsOneWidget);
+      await tester.tap(find.text('内置 / 其他插件（1）'));
+      await tester.pumpAndSettle();
       expect(
         tester.getTopLeft(find.text('Bash 工具')).dy,
         greaterThan(tester.getTopLeft(find.text('只能在电脑上改')).dy),
         reason: '按 moduleName 猜就会把 a 也塞进包里',
       );
+    });
+
+    testWidgets('无包归属的内置插件超过 20 个时默认收起', (tester) async {
+      final many = [
+        for (var i = 0; i < 25; i++)
+          {
+            'entryId': 'builtin-$i',
+            'moduleName': '@deepseek-ai/dsh-builtin-$i',
+            'enabled': true,
+            'readOnlyReason': 'management-required',
+          },
+      ];
+      final app = await _app(_PluginClient(rows: many));
+      addTearDown(app.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: DshTheme.dark(),
+          home: PluginsPageHost(app: app),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('内置 / 其他插件（25）'), findsOneWidget);
+      expect(find.text('@deepseek-ai/dsh-builtin-0'), findsNothing);
+      await tester.tap(find.text('内置 / 其他插件（25）'));
+      await tester.pumpAndSettle();
+      expect(find.text('@deepseek-ai/dsh-builtin-0'), findsOneWidget);
+    });
+
+    testWidgets('搜索框可过滤扩展包与折叠的内置插件', (tester) async {
+      final many = [
+        for (var i = 0; i < 25; i++)
+          {
+            'entryId': 'builtin-$i',
+            'moduleName': '@deepseek-ai/dsh-builtin-$i',
+            'enabled': true,
+            'readOnlyReason': 'management-required',
+          },
+      ];
+      final app = await _app(_PluginClient(rows: many));
+      addTearDown(app.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: DshTheme.dark(),
+          home: PluginsPageHost(app: app),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('@deepseek-ai/dsh-builtin-17'), findsNothing);
+      await tester.enterText(find.byType(TextField), 'builtin-17');
+      await tester.pumpAndSettle();
+      expect(find.text('@deepseek-ai/dsh-builtin-17'), findsOneWidget);
+      expect(find.text('@deepseek-ai/dsh-builtin-0'), findsNothing);
+    });
+
+    testWidgets('仅看已启用筛选与扩展包内子行精确匹配过滤', (tester) async {
+      final app = await _app(
+        _PluginClient(
+          bundles: const [
+            {
+              'name': 'dsh-tool-bundle',
+              'version': '1.0.0',
+              'installed': true,
+              'enabled': true,
+              'rows': [
+                {
+                  'rowId': 'bash',
+                  'moduleName': '@deepseek-ai/dsh-tool-bash',
+                  'entryId': 'child-bash',
+                },
+                {
+                  'rowId': 'disabled',
+                  'moduleName': '@deepseek-ai/dsh-tool-disabled',
+                  'entryId': 'child-off',
+                },
+              ],
+            },
+          ],
+          rows: const [
+            {
+              'entryId': 'child-bash',
+              'moduleName': '@deepseek-ai/dsh-tool-bash',
+              'meta': {
+                'title': {'zh': 'Bash 工具'},
+              },
+              'enabled': true,
+              'fiberPhase': 'active',
+            },
+            {
+              'entryId': 'child-off',
+              'moduleName': '@deepseek-ai/dsh-tool-disabled',
+              'meta': {
+                'title': {'zh': '已停用子插件'},
+              },
+              'enabled': false,
+              'fiberPhase': 'inactive',
+            },
+          ],
+        ),
+      );
+      addTearDown(app.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: DshTheme.dark(),
+          home: PluginsPageHost(app: app),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Bash 工具'), findsOneWidget);
+      expect(find.text('已停用子插件'), findsOneWidget);
+
+      await tester.tap(find.text('仅看已启用'));
+      await tester.pumpAndSettle();
+      expect(find.text('Bash 工具'), findsOneWidget);
+      expect(find.text('已停用子插件'), findsNothing);
+
+      await tester.tap(find.text('仅看已启用'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'dsh-tool-disabled');
+      await tester.pumpAndSettle();
+      expect(find.text('已停用子插件'), findsOneWidget);
+      expect(find.text('Bash 工具'), findsNothing);
     });
   });
 }

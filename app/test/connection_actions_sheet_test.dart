@@ -8,6 +8,7 @@
 /// 3. 加块不动原来的动作行（**2026-11-04 起常驻的是「添加电脑」/「重新连接」/「取消」**）。
 library;
 
+import 'package:dsh_mobile/data/app_model.dart';
 import 'package:dsh_mobile/model/chat_item.dart';
 import 'package:dsh_mobile/theme/dsh_theme.dart';
 import 'package:dsh_mobile/ui/connection_actions_sheet.dart';
@@ -15,31 +16,43 @@ import 'package:dsh_mobile/ui/dsh_popover.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'widget_test.dart' show FakeClient;
+
+class _SheetModel extends AppModel {
+  _SheetModel(this.currentConnectionSummary) : super(client: FakeClient());
+
+  @override
+  final ConnectionSummary currentConnectionSummary;
+}
+
 Widget _host({
   required ConnectionSummary connection,
   required VoidCallback onRePair,
   VoidCallback? onAddHost,
   Rect? anchor,
   HostSwitchSeam? hostSwitch,
-}) => MaterialApp(
-  theme: DshTheme.dark(),
-  home: Scaffold(
-    body: Builder(
-      builder: (context) => TextButton(
-        onPressed: () => showConnectionActionsSheet(
-          context,
-          connection: connection,
-          onRePair: onRePair,
-          // 常驻的多机入口：这一屏现在靠它当"动作行"的样本。
-          onAddHost: onAddHost ?? () {},
-          anchor: anchor,
-          hostSwitch: hostSwitch,
+}) {
+  final app = _SheetModel(connection);
+  addTearDown(app.dispose);
+  return MaterialApp(
+    theme: DshTheme.dark(),
+    home: Scaffold(
+      body: Builder(
+        builder: (context) => TextButton(
+          onPressed: () => showConnectionActionsSheet(
+            context,
+            app: app,
+            onRePair: onRePair,
+            onAddHost: onAddHost ?? () {},
+            anchor: anchor,
+            hostSwitch: hostSwitch,
+          ),
+          child: const Text('open'),
         ),
-        child: const Text('open'),
       ),
     ),
-  ),
-);
+  );
+}
 
 void main() {
   const fellBack = (
@@ -74,11 +87,7 @@ void main() {
   testWidgets('动作行：「添加电脑」pop 并回调（2026-11-04 起它才是常驻入口）', (tester) async {
     var added = 0;
     await tester.pumpWidget(
-      _host(
-        connection: fellBack,
-        onRePair: () {},
-        onAddHost: () => added++,
-      ),
+      _host(connection: fellBack, onRePair: () {}, onAddHost: () => added++),
     );
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();

@@ -37,13 +37,15 @@
 
 `<hostId>` 是那台电脑的 Ed25519 公钥（`pcSignPubHex`，配对时钉死）。**一台电脑一个桶**：
 切到另一台只换桶，不删任何桶 —— 否则"切走再切回"会看不到上次的页签与草稿。
-切换本身（连接 sheet 的「切换电脑」）是**换凭据槽 + 重新装配 `AppModel`**，
-所以"只显示当前这台的数据"由装配结构保证，不靠界面过滤（`app-channel-client.md` §6.4）。
+切换电脑时，应用切换凭据槽，复用或创建目标电脑的 `AppModel`，并重建聊天页。
+两台电脑的会话 ID 即使相同，输入框、待发图片与滚动位置也相互隔离（`app-channel-client.md` §6.4）。
 没有电脑身份时（未配对 / 单测没装配身份）键用 `host.<field>` 的平铺形状 ——
 那是"状态不属于任何一台电脑"，**不是旧数据迁移**：拿到身份后不搬、不删（协议未发版，没有存量）。
 
 ## 3. 存储、迁移与清理
 
+- 启动时从一次安全存储读取中取得目标凭据与电脑列表。首屏用 `device.*` 恢复主题和透明度，
+  壁纸在本地异步载入。聊天运行条与子智能体列表的用时标签仅在应用可见时按秒刷新。
 - 存储仍是 `meta` 表（`ItemStore` 的 k/v），**没有新表**；`ItemStore` 为此只加了两个方法：
   `readMetaPrefix(prefix)` 与 `deleteMeta(prefix, {includePrefixed: true})`
   （`app/lib/data/store.dart`）。后者必须能**精确删**：`sid-1` 是 `sid-10` 的字符串前缀。
@@ -62,7 +64,9 @@
 
 | 状态 | 活值 | 说明 |
 |---|---|---|
-| 草稿文本 | `ChatPageState._input`（`TextEditingController`） | **唯一主人**。恢复走 `AppModel` 监听回调（不在 `build` 里读盘），只设 `controller.text`、**不请求焦点**（输入法只许用户点输入框引起，`input-focus.md`） |
+| 草稿文本 | `ChatPageState._input`（`TextEditingController`） | 切换会话立即撤下原正文和选区。新会话的磁盘草稿仅在用户尚未编辑时填入，恢复不请求焦点 |
+| 发送与附件 | `_ComposerDraft` | 每个会话独立。回执只清除提交时的附件和未经后续编辑的正文。待发图片只在当前电脑的聊天页面内存中保留 |
+| 聊天列表 | `_ConversationFlow` | 同一会话刷新保留阅读位置，换会话从最新一条开始。上一条、下一条以视口上沿为基准 |
 | 页签 | `AppModel.viewOf(sid)`（内存 map，`openSession` 时懒读一次） | 写的是 id |
 | 提问进度 | `TakeoverController`（读写端口注入，页面接到 `AppModel`） | 形状见 §2；收束时删 |
 

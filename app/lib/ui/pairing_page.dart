@@ -40,7 +40,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../core/crypto.dart';
-import '../core/endpoint.dart' show isPrivateOrLoopback;
 import '../core/errors.dart';
 import '../core/frame.dart';
 import '../core/pairing.dart';
@@ -94,19 +93,11 @@ class PairingResult {
   final String devId;
 }
 
-/// 这个中转地址是不是"公网 + 明文"（= 需要用户显式同意的那一档）。
-///
-/// 判据与 `core/endpoint.dart` 的地址边界同源：`ws://` 且主机不是非公网。
-bool _plaintextPublicRelay(String relayUrl) {
-  final uri = Uri.tryParse(relayUrl);
-  if (uri == null || uri.scheme != 'ws' || uri.host.isEmpty) return false;
-  return !isPrivateOrLoopback(uri.host);
-}
-
 /// 配对页。
 class PairingPage extends StatefulWidget {
   const PairingPage({
     super.key,
+    required this.onSave,
     required this.onPaired,
     required this.send,
     required this.transportFor,
@@ -119,7 +110,10 @@ class PairingPage extends StatefulWidget {
     this.myIpv4,
   });
 
-  /// 配对成功时回调（上层负责落盘与建连）。
+  /// 收到有效回执即保存。失败时用同一份结果重试，不再提交配对码。
+  final Future<void> Function(PairingResult result) onSave;
+
+  /// 凭据已保存，用户看完指纹后进入正式连接。
   final Future<void> Function(PairingResult result) onPaired;
 
   /// HTTP 缝（换票用）。实现在装配层注入 —— 这一页不认识 `package:http`。
@@ -145,8 +139,7 @@ class PairingPage extends StatefulWidget {
 
   /// 允许**公网明文**的中转（用户自部署、暂无域名/证书）。
   ///
-  /// 这一档不是"默认放宽"：配对页会把"明文、元数据可见"摆在确认卡上，
-  /// 用户点「确认并配对」那一下就是显式同意（见 `core/endpoint.dart` 的注释）。
+  /// 只允许解析并提示，必须在拨号前另行确认。
   final bool allowInsecurePublic;
 
   /// 顶部常驻的一句话（**为什么会被送到这一页**）。
@@ -202,6 +195,9 @@ class _PairingPageState extends State<PairingPage> {
   String? _pcFingerprint;
 
   PairingResult? _result;
+  bool _saved = false;
+
+  bool get _canConnect => !_busy && _attempt == null && _result == null;
 
   @override
   void dispose() {
@@ -219,23 +215,56 @@ class _PairingPageState extends State<PairingPage> {
   /// 后面的换票 / 升级 / 受限握手 / 确认 / 落盘**完全同一套**。
   /// 另写一条就等于让"配对怎么走"有两个答案,而它们迟早不一致。
   Future<void> _scan() async {
+    if (!_canConnect) return;
     final scanned = await Navigator.of(
       context,
     ).push<String>(MaterialPageRoute(builder: (_) => const QrScanPage()));
     // `null` = 用户按返回退出取景;空串 = 扫到了但不是我们要的载荷。
-    if (scanned == null || scanned.isEmpty) return;
+    if (!mounted || scanned == null || scanned.isEmpty) return;
     _input.text = scanned;
     await _connect();
   }
 
+  // 地址同意与设备授权分开，见 .agents/notes/implemented/2026-12-18-pairing-boundaries.md
+  Future<bool> _confirmPlaintext(PairingOffer offer) async {
+    final relayWarning = offer.hasPublicPlaintextRelay
+        ? '明文换票还可能暴露设备令牌。配对成功后将记住允许公网明文中转的设置。'
+        : '';
+    // 关闭弹窗（含系统返回）不给授权。packages/flutter/lib/src/material/dialog.dart:1484
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('允许公网明文连接？'),
+        content: Text(
+          '将尝试连接电脑，可能用到以下地址：\n${offer.publicPlaintextUrls.join('\n')}\n\n'
+          '聊天内容仍端到端加密，但网络上的人可能看到设备名、公钥、邀请标识、帧大小和时序。'
+          '$relayWarning建议改用 wss://。\n\n'
+          '配对码仍需你核对电脑后确认发送。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('允许并连接'),
+          ),
+        ],
+      ),
+    );
+    return approved == true;
+  }
+
   /// 第一段：解析二维码 → 换票 → 带票升级 → 受限握手。**不发秘密。**
   Future<void> _connect() async {
+    if (!_canConnect) return;
     final text = _input.text.trim();
     if (text.isEmpty) return;
     setState(() {
       _busy = true;
       _error = null;
-      _result = null;
       _busyLabel = '解析二维码…';
     });
     try {
@@ -244,6 +273,9 @@ class _PairingPageState extends State<PairingPage> {
         allowInsecureLocal: widget.allowInsecureLocal,
         allowInsecurePublic: widget.allowInsecurePublic,
       );
+      final needsConsent = offer.publicPlaintextUrls.isNotEmpty;
+      if (needsConsent && !await _confirmPlaintext(offer)) return;
+      if (!mounted) return;
       // 旧配对标识：**只有扫的是同一台电脑**（pcId 相同）才报上去。
       // 换一台电脑时它是 null —— 那边没有旧行可替换，报了也白报。
       final previousPairingId = widget.previousPairingIdOf?.call(offer.pcId);
@@ -254,6 +286,7 @@ class _PairingPageState extends State<PairingPage> {
       final fingerprint = (await sha256Hex(
         offer.pcSignPubHex,
       )).substring(0, 16);
+      if (!mounted) return;
 
       final attempt = await beginPairing(
         offer: offer,
@@ -263,7 +296,7 @@ class _PairingPageState extends State<PairingPage> {
         transportFor: widget.transportFor,
         onStage: _setBusy,
         allowInsecureLocal: widget.allowInsecureLocal,
-        allowInsecurePublic: widget.allowInsecurePublic,
+        allowInsecurePublic: needsConsent,
         myIpv4: widget.myIpv4,
       );
       if (!mounted) {
@@ -296,7 +329,8 @@ class _PairingPageState extends State<PairingPage> {
   Future<void> _commit() async {
     final attempt = _attempt;
     final masterSeedHex = _masterSeedHex;
-    if (attempt == null || masterSeedHex == null) return;
+    if (_busy || attempt == null || masterSeedHex == null) return;
+    final save = widget.onSave;
     setState(() {
       _busy = true;
       _error = null;
@@ -317,13 +351,15 @@ class _PairingPageState extends State<PairingPage> {
         pcId: ack.pcId,
         devId: ack.devId,
       );
-      if (!mounted) return;
-      setState(() {
-        // 提交完这条短连接就关了（`PairingAttempt.commit` 的 finally）：
-        // 之后再点一次"确认"没有意义，所以把它摘掉。
-        _attempt = null;
-        _result = result;
-      });
+      if (mounted) {
+        setState(() {
+          _attempt = null;
+          _result = result;
+          _masterSeedHex = null;
+        });
+      }
+      // 即使页面在回执抵达后被卸载，也要用提交前捕获的回调保存。
+      await _saveResult(result, save);
     } on ProtocolException catch (error) {
       // **如实报**：回执丢失时这一句是"结果待确认"，而不是"没配对过"。
       _showError('${error.message}（${error.code.wire}）');
@@ -340,8 +376,43 @@ class _PairingPageState extends State<PairingPage> {
     }
   }
 
+  Future<void> _saveResult(
+    PairingResult result,
+    Future<void> Function(PairingResult) save,
+  ) async {
+    try {
+      await save(result);
+      if (mounted) setState(() => _saved = true);
+    } catch (_) {
+      // 安全存储的异常可能含敏感字段，不展示原始异常。
+      _showError('电脑已登记这台设备，但手机未能保存配对信息。请重试保存，无需重新扫码。');
+    }
+  }
+
+  Future<void> _finish() async {
+    final result = _result;
+    if (_busy || result == null) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      if (!_saved) {
+        await _saveResult(result, widget.onSave);
+        if (mounted) setState(() => _busy = false);
+        return;
+      }
+      // 成功后由宿主换页；只在失败时重新开放按钮，避免换页前再次进入。
+      await widget.onPaired(result);
+    } catch (_) {
+      _showError('配对信息已保存，启动连接失败。请重试。');
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   /// 用户放弃这一轮候选：关掉短连接，回到可重扫的状态。
   Future<void> _cancelAttempt() async {
+    if (_busy) return;
     final attempt = _attempt;
     setState(() {
       _attempt = null;
@@ -362,12 +433,27 @@ class _PairingPageState extends State<PairingPage> {
     setState(() => _busyLabel = label);
   }
 
+  void _back() {
+    if (_busy && (_attempt != null || _result != null)) return;
+    if (_result == null) {
+      widget.onCancel?.call();
+    } else if (_saved && _error == null) {
+      unawaited(_finish());
+    } else if (_saved) {
+      // 正式连接装配失败时，用户可以退出。凭据已保存，下次启动仍可用。
+      widget.onCancel?.call();
+    } else {
+      unawaited(_discard());
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.dshColors;
     final attempt = _attempt;
     final result = _result;
-    return Scaffold(
+    final locked = _busy && (attempt != null || result != null);
+    final page = Scaffold(
       backgroundColor: c.bgBase,
       appBar: AppBar(
         backgroundColor: c.sidebar,
@@ -378,11 +464,28 @@ class _PairingPageState extends State<PairingPage> {
             ? null
             : IconButton(
                 tooltip: '返回',
-                onPressed: widget.onCancel,
+                onPressed: locked ? null : _back,
                 icon: DshIcon('chevronLeft', size: 20, color: c.labelPrimary),
               ),
       ),
-      body: ListView(
+      body: _buildBody(context),
+    );
+    // packages/flutter/lib/src/widgets/pop_scope.dart:125,165
+    return PopScope<void>(
+      canPop: widget.onCancel == null && !locked && result == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && widget.onCancel != null) _back();
+      },
+      child: page,
+    );
+  }
+
+  Widget _buildBody(BuildContext context) {
+    final result = _result;
+    if (result == null) {
+      final c = context.dshColors;
+      final attempt = _attempt;
+      return ListView(
         padding: const EdgeInsets.all(16),
         children: [
           // **为什么会被送到这一页**：常驻，不随 SnackBar 消失。
@@ -428,7 +531,7 @@ class _PairingPageState extends State<PairingPage> {
           // 上下文切换，见
           // `.agents/notes/implemented/2026-10-14-pairing-scans-in-app.md`
           FilledButton.icon(
-            onPressed: _busy || attempt != null ? null : _scan,
+            onPressed: _canConnect ? _scan : null,
             style: FilledButton.styleFrom(
               backgroundColor: c.accentBlue,
               foregroundColor: c.onAccent,
@@ -449,6 +552,7 @@ class _PairingPageState extends State<PairingPage> {
           const SizedBox(height: 8),
           TextField(
             controller: _input,
+            readOnly: !_canConnect,
             minLines: 3,
             maxLines: 6,
             // **关掉输入法联想**：这一格是 JSON，手打时被自动纠错/候选词改一个字符
@@ -478,7 +582,7 @@ class _PairingPageState extends State<PairingPage> {
           const SizedBox(height: 12),
           FilledButton(
             // 已经有一条候选通道挂着时不许再开一条（中转对同一台设备只该有一条）。
-            onPressed: _busy || attempt != null ? null : _connect,
+            onPressed: _canConnect ? _connect : null,
             style: FilledButton.styleFrom(
               backgroundColor: c.accentBlue,
               foregroundColor: c.onAccent,
@@ -508,17 +612,47 @@ class _PairingPageState extends State<PairingPage> {
               replacing: _previousPairingId != null,
             ),
           ],
-          if (result != null) ...[
-            const SizedBox(height: 16),
-            _DoneCard(
-              result: result,
-              deviceName: widget.deviceName,
-              onDone: () => unawaited(widget.onPaired(result)),
-            ),
-          ],
+        ],
+      );
+    }
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        if (_error != null) _ErrorBox(message: _error!),
+        if (_saved)
+          _DoneCard(
+            result: result,
+            deviceName: widget.deviceName,
+            onDone: _busy ? null : _finish,
+          )
+        else if (_busy)
+          const Center(child: Text('正在保存配对信息…'))
+        else
+          FilledButton(onPressed: _finish, child: const Text('重试保存')),
+      ],
+    );
+  }
+
+  Future<void> _discard() async {
+    if (_busy) return;
+    final leave = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('放弃保存？'),
+        content: const Text('退出后可能需要重新配对。电脑上的设备记录仍会保留。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('留下重试'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('放弃并退出'),
+          ),
         ],
       ),
     );
+    if (mounted && leave == true) widget.onCancel?.call();
   }
 }
 
@@ -654,10 +788,7 @@ class _IdentityCard extends StatelessWidget {
             '确认之后，配对码才会加密发过去 —— 电脑此刻还没有这台设备的任何记录。',
             style: TextStyle(fontSize: 11, color: c.labelTertiary),
           ),
-          // **公网明文**（用户自部署中转）：必须摆明代价，并让"确认并配对"这一下
-          // 成为**显式同意**。判据与地址边界同一条（`core/endpoint.dart`）：
-          // 公网 + `ws://` 才提示；非公网（局域网/组网）不打扰。
-          if (_plaintextPublicRelay(offer.relayUrl)) ...[
+          if (offer.publicPlaintextUrls.isNotEmpty) ...[
             const SizedBox(height: 8),
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -666,8 +797,9 @@ class _IdentityCard extends StatelessWidget {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '这台电脑的中转是明文连接（ws://，自部署）：内容仍然端到端加密，'
-                    '但网络上的元数据（帧大小与时序）可见。点「确认并配对」即表示接受。',
+                    offer.hasPublicPlaintextRelay
+                        ? '你已允许公网明文中转。配对成功后将记住此设置。'
+                        : '你已允许通过二维码中的公网明文地址直连。',
                     style: TextStyle(fontSize: 11, color: c.stateError),
                   ),
                 ),
@@ -743,7 +875,7 @@ class _DoneCard extends StatelessWidget {
 
   final PairingResult result;
   final String deviceName;
-  final VoidCallback onDone;
+  final VoidCallback? onDone;
 
   @override
   Widget build(BuildContext context) {

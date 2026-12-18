@@ -167,21 +167,61 @@ Set<String> assistantHeadItemIds(List<ChatItem> visibleItems) {
 }
 
 /// 可折叠的轮号集合（UI 用它决定哪些收口行要画箭头）。
-Set<int> collapsibleTurns(List<TurnGroup> groups) => {
+Set<int> collapsibleTurns(
+  List<TurnGroup> groups, {
+  bool includeRunning = false,
+}) => {
   for (final group in groups)
-    if (group.collapsible) group.turn!,
+    if (group.collapsible ||
+        (includeRunning &&
+            group.turn != null &&
+            group.hasProcess &&
+            !group.closed))
+      group.turn!,
 };
 
 /// 折叠后的条目表：把"收起"的那些轮里的过程条目去掉，顺序不变。
 ///
 /// [isExpanded] 为假 ⇒ 该轮收起。**未归属组永远不收起**（它没有轮号）。
+/// [collapseRunning] 为真时，运行中尚未收口但包含过程的轮次也同样默认折叠，
+/// 并补入一条合成的运行中 [TurnProcessItem] 供用户按需点开实时过程。
 List<ChatItem> applyTurnCollapse(
   List<TurnGroup> groups, {
   required bool Function(int turn) isExpanded,
-}) => [
-  for (final group in groups)
-    if (group.collapsible && !isExpanded(group.turn!))
-      ...group.items.where((item) => !isProcessItem(item))
-    else
-      ...group.items,
-];
+  bool collapseRunning = false,
+}) {
+  final out = <ChatItem>[];
+  for (final group in groups) {
+    if (group.collapsible) {
+      if (!isExpanded(group.turn!)) {
+        out.addAll(group.items.where((item) => !isProcessItem(item)));
+      } else {
+        out.addAll(group.items);
+      }
+      continue;
+    }
+    if (collapseRunning &&
+        group.turn != null &&
+        group.hasProcess &&
+        !group.closed) {
+      final synthetic = TurnProcessItem(
+        itemId: 'running-process:${group.turn}',
+        seq: group.items.last.seq,
+        updatedAt: group.items.last.updatedAt,
+        turn: group.turn,
+        toolCallCount: group.items.whereType<ToolCallItem>().length,
+        messageCount: group.items.where(isProcessItem).length,
+        running: true,
+      );
+      if (!isExpanded(group.turn!)) {
+        out.addAll(group.items.where((item) => !isProcessItem(item)));
+      } else {
+        out.addAll(group.items);
+      }
+      out.add(synthetic);
+      continue;
+    }
+    out.addAll(group.items);
+  }
+  return out;
+}

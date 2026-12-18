@@ -83,10 +83,10 @@ class EndpointTransport implements ChannelTransport {
   /// **不在每请求上加超时**：总预算只在这一层（拨号），请求与心跳照旧各有自己的 60 s。
   final Duration totalBudget;
 
-  /// 相邻两条端点的启动间隔（Happy Eyeballs 的 250ms）。
+  /// 尚有端点在连接时，相邻两次启动的间隔（Happy Eyeballs 的 250ms）。
   ///
   /// 全 0 也能工作（同时拨），但会同时占满 N 条 socket；错开让"首选通常最快"
-  /// 这一点先兑现，死地址晚 250ms 才开始，不影响总耗时量级。
+  /// 这一点先兑现。若已经没有任何候选在连接，立即尝试下一条。
   final Duration dialStagger;
 
   /// 当前端点表。
@@ -111,6 +111,17 @@ class EndpointTransport implements ChannelTransport {
 
   ChannelTransport? _active;
 
+  // 结束旧竞速，不让迟到的 socket 替换当前连接。底层拨号返回后自行关闭。
+  // 见 .agents/notes/implemented/2026-12-18-mobile-lifecycle.md
+  int _generation = 0;
+  void Function()? _cancelDial;
+
+  void _invalidateDial() {
+    _generation++;
+    _cancelDial?.call();
+    _cancelDial = null;
+  }
+
   /// 用户点名的那个端点（`null` = 走自动队列）。
   ///
   /// **只影响下一次 `connect()`**：点名是"这一次就用它"，不是"以后都用它" ——
@@ -128,9 +139,13 @@ class EndpointTransport implements ChannelTransport {
 
   @override
   Future<Stream<TransportEvent>> connect() async {
+    _invalidateDial();
+    final generation = _generation;
+    const cancelled = TransportException('拨号已取消');
     // 上一次的连接先收干净：不的话 `send` 会委托给一条已经断的 socket，
     // 而调用方看到的是"发成功了"（`_inner.send` 回 true 的旧连接）。
     await _disposeActive();
+    if (generation != _generation) throw cancelled;
 
     // **现读**：发现结果（`endpoint.describe`）只在连接器自报之后才有，
     // 而那之后要立刻能拨到它 —— 构造时定格就得重启 App。
@@ -146,19 +161,34 @@ class EndpointTransport implements ChannelTransport {
     final outcome = Completer<Object>();
     final failures = <_DialFailure>[];
     final relayGate = _RelayGate();
-    var pending = endpoints.length;
+    var nextIndex = 0;
+    var inFlight = 0;
     var sealed = false;
+    Completer<void>? stagger;
+
+    // 同一个等待可能被计时器、最后一条失败或本轮结束唤醒，只完成一次。
+    void wakeScheduler() {
+      stagger?.complete();
+      stagger = null;
+    }
 
     void settle(Object value) {
       if (sealed) return;
       sealed = true;
+      _cancelDial = null;
+      wakeScheduler();
       outcome.complete(value);
     }
 
+    _cancelDial = () => settle(_Fatal(cancelled, StackTrace.current));
+
     void finishOne() {
-      pending -= 1;
-      if (pending == 0 && !sealed) {
+      inFlight -= 1;
+      if (sealed || inFlight != 0) return;
+      if (nextIndex == endpoints.length) {
         settle(_AllFailed(failures));
+      } else {
+        wakeScheduler();
       }
     }
 
@@ -238,6 +268,7 @@ class EndpointTransport implements ChannelTransport {
             '(${DateTime.now().difference(attemptStart).inMilliseconds}ms): ${failure.message}',
           );
           await _closeQuietly(transport);
+          if (generation != _generation) return;
           // 终态也照旧报一次拨号结果：它是事实（这一轮确实没通），
           // 而设置页要能显示"为什么这条连不上"。
           onAttempt?.call(
@@ -264,14 +295,19 @@ class EndpointTransport implements ChannelTransport {
       }
     }
 
-    // **并发拨号，按表顺序错开启动**。赢家一出现就停止启动后面的端点；
-    // 已经在飞的由它自己看到 `sealed` 后关闭。
+    // 仅在已有候选还可能胜出时让它先跑。排队等中转闸的候选也计入在飞数。
+    // 见 .agents/notes/implemented/2026-12-18-mobile-latency.md
     unawaited(() async {
-      for (var index = 0; index < endpoints.length; index += 1) {
-        if (index > 0 && dialStagger > Duration.zero) {
-          await Future<void>.delayed(dialStagger);
+      while (!sealed && nextIndex < endpoints.length) {
+        if (inFlight > 0 && dialStagger > Duration.zero) {
+          final wait = stagger = Completer<void>();
+          final timer = Timer(dialStagger, wakeScheduler);
+          await wait.future;
+          timer.cancel();
+          if (sealed) return;
         }
-        if (sealed) return;
+        final index = nextIndex++;
+        inFlight += 1;
         unawaited(dial(endpoints[index], index));
       }
     }());
@@ -306,7 +342,10 @@ class EndpointTransport implements ChannelTransport {
   bool send(String line) => _active?.send(line) ?? false;
 
   @override
-  Future<void> close() => _disposeActive();
+  Future<void> close() {
+    _invalidateDial();
+    return _disposeActive();
+  }
 
   Future<void> _disposeActive() async {
     final active = _active;

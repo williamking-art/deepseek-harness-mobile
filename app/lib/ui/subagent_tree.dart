@@ -34,8 +34,6 @@
 /// 展开集合与"正在跑 ⇒ 每秒刷新一次时长"。其余全部来自 `AppModel`。
 library;
 
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import '../core/job.dart' show SubagentRow;
@@ -44,6 +42,7 @@ import '../theme/dsh_colors.dart';
 import '../theme/dsh_icons.dart';
 import '../theme/dsh_theme.dart';
 import 'dsh_state_dot.dart';
+import 'visible_second_timer.dart';
 
 /// 目录树。
 class SubagentTree extends StatefulWidget {
@@ -106,7 +105,7 @@ class _SubagentTreeState extends State<SubagentTree> {
   /// 时长是"每秒长一格"的（Web 每层一个 1 秒定时器，`:205-211`），
   /// 所以这一层持有一个 `now`。只在**看得见的行里有在跑的**时才转。
   late int _now = widget.clock();
-  Timer? _ticker;
+  VisibleSecondTimer? _ticker;
 
   @override
   void initState() {
@@ -123,20 +122,19 @@ class _SubagentTreeState extends State<SubagentTree> {
 
   @override
   void dispose() {
-    _ticker?.cancel();
+    _ticker?.dispose();
     super.dispose();
   }
 
   /// 看得见的行里有在跑的就走秒，没有就停（**不留一个空转的定时器**）。
   void _syncTicker() {
     final running = _visibleNodes().any((node) => node.running);
-    if (running && _ticker == null) {
-      _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted) return;
-        setState(() => _now = widget.clock());
-      });
-    } else if (!running && _ticker != null) {
-      _ticker!.cancel();
+    if (running) {
+      _ticker ??= VisibleSecondTimer(
+        () => setState(() => _now = widget.clock()),
+      );
+    } else {
+      _ticker?.dispose();
       _ticker = null;
     }
   }

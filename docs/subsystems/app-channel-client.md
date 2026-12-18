@@ -374,7 +374,7 @@ app/lib/platform/
 | 归属 | 连接器自报的端点盖上**当前配对那台电脑的 Ed25519 公钥**（`pcSignPubHex` → `hostId`，客户端字段，不上线）；**换了一台电脑后，旧电脑报过的自动条目直接剪掉**，手填的永不动。用公钥不用 `pcId`：后者是连接器 id，默认 `"local"`，两台电脑会撞 | `data/endpoint_book.dart` 的 `mergeDiscoveredEndpoints`、`.agents/notes/implemented/2026-10-29-endpoint-host-scoped-pruning.md` |
 | 按 id 记账的四样 | `hidden` / `succeeded` / 拨号记录（`attempts`）/ "记住的那条"（`remembered`）都按 `Endpoint.id`；**同一个 url 属于两台电脑时互不继承**（B 不会因为 A 成功过而保留 A 的死地址） | `core/endpoint.dart` 的 `endpointIdOf` / `EndpointMeta`、`data/endpoint_book.dart`、`.agents/notes/implemented/2026-10-30-endpoint-and-ui-state-host-scoping.md` |
 | 拨号次序 | 记住的那条 → 同 /24 的 → 本机其余 → **别的电脑报的** → **冷却中的**；**不删、不永久降权**（降权等于"出门一次就再也回不到直连"） | `core/endpoint.dart` 的 `dialOrder`、`core/endpoint_transport.dart` |
-| 拨号方式 | **竞速**：按表顺序错开 250ms 启动，第一个建立 socket 的赢，其余立刻关（**不进握手**）。中转端点同一时刻只让一条在飞（`replaced` 语义会顶掉前一条），直连可并发。总耗时 ≈ 单条上限 + 错开，不随端点条数线性增长 | `core/endpoint_transport.dart`、`.agents/notes/implemented/2026-10-30-dial-racing-and-buffer-trim.md` |
+| 拨号方式 | **竞速**：按表顺序启动。已有候选仍在连接时错开 250ms，全部已启动的候选都失败时立即拨下一条。第一个建立 socket 的赢，其余立刻关（**不进握手**）。中转端点同一时刻只让一条在飞（`replaced` 语义会顶掉前一条），直连可并发。 | `core/endpoint_transport.dart`、`.agents/notes/implemented/2026-12-18-mobile-latency.md` |
 | 失败冷却 | 最近一次拨号**失败**且距今 < 60s 的端点排到队尾（**连"记住的那条"也不例外**）；窗口一过自动回原位；成功即清。记录带时间戳（`EndpointAttempt.atMs`），**没有时间戳的旧记录不参与冷却**（不猜）。60s 的取值依据：直连 3s / 中转 10s 超时 + 连接层 10s 退避上限 ≈ 几轮重试 | `core/endpoint.dart` 的 `isCooling` / `kEndpointCooldown` |
 | 建连超时 | 直连 3s、中转 10s —— 直连是同一局域网（死的地址立刻知道），中转可能在公网 | `platform/transport_factory.dart` |
 | 全失败时的语义 | 抛一条 `TransportException`，**只带最后一个端点的原因与 code**；前面几条为什么失败不逐条上报（界面显示一条即可，逐条要另开面） | `core/endpoint_transport.dart` |
@@ -425,23 +425,23 @@ app/lib/platform/
 
 时机与代价见 `.agents/notes/implemented/2026-10-30-pairing-slots.md`。
 
-### 6.4 切换电脑与独占（1:1）
+### 6.4 切换电脑与连接占用
 
-一台手机任一时刻只连一台电脑，一台电脑任一时刻只服务一台设备。手机侧的三条定案：
+一台手机可同时保持多台电脑的连接，聊天页只显示当前选中的一台。每台电脑的设备占用由连接器判断。
 
-1. **切换立即生效**：先 `dispose` 旧客户端（socket 随之关闭，电脑侧占用位释放）→
-   换凭据槽（`PairingStore.activate`）→ 用**另一个槽**重新装配 `AppModel` → `start()`。
-   与配对成功走同一条线（`main.dart` 的 `_assemble` / `_onPaired` / `_switchTo`）；
-   `AppModel` 里**不存"当前是哪台"**，真值是凭据槽的 `active` + 装配层的 `_credentials`。
-   界面立刻只显示目标那台的数据（此刻为空），**绝不允许"B 的名字下面挂着 A 的数据"**。
-2. **失败不回滚**：切换后连不上就停在目标那台的「未连接（原因）」，给
-   「重试连接」与「切回上一台」两个显式出口（连接操作 sheet）。回滚会让人以为切成功了。
+1. **切换电脑**时，`main.dart` 优先复用目标电脑的 `AppModel`。已有实例会先写完待保存的草稿，
+   再读取界面偏好。新实例从目标凭据槽装配，启动前同步前后台状态。切换期间其他电脑保持在线。
+2. **切换结果**由 `PairingStore.activate` 和当前实例共同确定。新实例启动抛错时界面恢复到原电脑，
+   并尝试恢复原凭据槽。网络断开时，当前电脑的面板显示原因和对应的重试入口。
 3. **不自动挑、不自动抢占**：没有"自动选一台能连的"这回事；电脑侧被别的设备占着时
    只回 `device/busy`，**不踢人**（契约 §4.1 的准入条）。
 
 被占用时手机侧的动作是 `busy-wait`（`core/errors.dart` 的 `ClientAction.busyWait`）：
 **不自动重连**，界面显示「未连接 · 电脑被占用」+ 占用者名字（来自关闭理由的说明部分，
 `connectionSummary` 的 `note`），手动重试走 `reconnect()`（它清掉这条结论）。
+
+顶栏与抽屉的连接面板打开期间持续显示当前连接状态和诊断。被占用或自动连接失败时，
+面板给出「重试连接」。用户主动断开后显示「重新连接」，凭据保留。
 
 **时间预算**（方案决策 7 的表，每一层只有一个判据处）：
 
@@ -451,7 +451,12 @@ app/lib/platform/
 | **拨号总预算** | **15s**（到点抛失败，已成结论） | `core/endpoint_transport.dart` 的 `totalBudget` |
 | 握手 / 首同步 / 请求与心跳 | 10s / 15s / 60s | 契约 §4.1、`core/handshake_driver.dart`、现有请求层 |
 | 提示时序 | 2s 出阶段 → 8s 「网络很慢」 → 15s 出结论 + 手动重试 | `model/chat_item.dart` 的 `connectionHintAt`（**只负责文案**） |
-| 结论之后 | 静默慢重试 60s ± 20% | `core/connection.dart` 的 `Backoff.nextSlow` + `sync_client_impl.dart` 的 `_onStateChanged` |
+| 结论之后 | 静默慢重试 60s ± 20% | `core/connection.dart` 的 `Backoff.nextSlow` + `sync_client_impl.dart` 的 `_scheduleRetry` |
+
+主动断开和普通后台断链会撤销拨号、心跳及退避任务。手动断开后须由用户重新连接。
+若后台声明写出时应用已恢复前台且仍使用同一连接，客户端补发前台声明。切换网络或
+关闭传输会终止旧一轮的候选调度，迟到的成功连接自行关闭。Android 前台服务保活期间
+继续使用正常心跳周期，检查时间按最后一帧与下一次探针或半开判定的到期时间计算。
 
 慢重试与快退避**共用同一份抖动算术**（`Backoff._jittered`），只是基准值与上界不同；
 "给过结论"由 `SyncClientProbe.lastConnectGaveUp` 表达，界面停在「连接不上」而不是每轮跳一次

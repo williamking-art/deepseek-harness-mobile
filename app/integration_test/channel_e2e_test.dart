@@ -11,8 +11,8 @@
 ///
 /// ```text
 /// 点「连接电脑」  → 换票(候选) → 升级 → 受限握手   ← 秘密还没出去
-/// 点「确认并配对」→ pair-commit（密文里是配对码）→ pair-result（设备令牌）
-/// 点「完成」      → 落盘并建连
+/// 点「确认并配对」→ pair-commit（密文里是配对码）→ pair-result（设备令牌）→ 落盘
+/// 点「完成」      → 建连
 /// ```
 ///
 /// 中间那一步是**人**的决定（`pairing-v2.md` §5）：确认之前电脑侧连这台设备的记录
@@ -134,6 +134,8 @@ void main() {
           allowInsecureLocal: true,
           onPaired: (result) async {
             captured = result;
+          },
+          onSave: (result) async {
             // 与装配点同一条路径：配对结果进安全存储。
             await pairingStore.save(
               PairedCredentials(
@@ -200,6 +202,7 @@ void main() {
     ).length;
     expect(sasCells, 6, reason: 'SAS 六位数字都要显示出来；实际 $sasCells 个格子');
 
+    expect(await pairingStore.load(), isNotNull, reason: '显示成功时凭据必须已经落盘');
     await tester.ensureVisible(find.text('完成'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('完成'));

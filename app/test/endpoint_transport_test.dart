@@ -67,12 +67,13 @@ void main() {
     void Function(Endpoint)? onActivated,
     void Function(Endpoint, EndpointAttempt)? onAttempt,
     Duration totalBudget = const Duration(seconds: 15),
+    Duration dialStagger = Duration.zero,
   }) {
     log = <Endpoint>[];
     created = <String, _FakeTransport>{};
     return EndpointTransport(
       // 竞速用例默认零错开：断言的是"同时启动"，不是 250ms 的节拍。
-      dialStagger: Duration.zero,
+      dialStagger: dialStagger,
       totalBudget: totalBudget,
       endpointsOf: () => endpoints,
       onActivated: onActivated,
@@ -346,9 +347,7 @@ void main() {
         ),
       ),
     );
-    // 竞速下 direct 也会被启动（零错开），但终态一结算就不再等它：
-    // `activeEndpoint` 仍是空的，错误码是 401 那一档。
-    expect(seen, contains(relay));
+    expect(seen, [relay], reason: '终态失败不能唤醒下一条拨号');
     expect(transport.activeEndpoint, isNull, reason: '终态时不该把任何一条当赢家');
   });
 
@@ -460,6 +459,104 @@ void main() {
   // ---------------------------------------------------------------------------
 
   group('拨号竞速', () {
+    testWidgets('拨号时关闭会撤销后续候选，并收掉迟到的成功连接', (tester) async {
+      final gate = Completer<void>();
+      final transport = build(
+        [direct, relay],
+        gates: {direct.url: gate.future},
+        dialStagger: const Duration(milliseconds: 250),
+      );
+      final result = expectLater(
+        transport.connect(),
+        throwsA(isA<TransportException>()),
+      );
+      await tester.pump();
+      await transport.close();
+      await tester.pump(const Duration(milliseconds: 300));
+      gate.complete();
+      await tester.pump();
+      await result;
+      expect(log, [direct]);
+      expect(created[direct.url]!.closed, isTrue);
+      expect(transport.activeEndpoint, isNull);
+    });
+
+    testWidgets('换网后旧拨号晚到，不能顶掉新连接或上报成功', (tester) async {
+      final gate = Completer<void>();
+      final activated = <Endpoint>[];
+      final transport = build(
+        [direct, relay],
+        gates: {direct.url: gate.future},
+        onActivated: activated.add,
+      );
+      transport.requestEndpoint(direct);
+      final first = expectLater(
+        transport.connect(),
+        throwsA(isA<TransportException>()),
+      );
+      await tester.pump();
+      transport.requestEndpoint(relay);
+      await transport.connect();
+      gate.complete();
+      await tester.pump();
+      await first;
+      expect(activated, [relay]);
+      expect(transport.activeEndpoint, relay);
+      expect(created[direct.url]!.closed, isTrue);
+      expect(created[relay.url]!.closed, isFalse);
+      await transport.close();
+    });
+
+    const stagger = Duration(milliseconds: 250);
+    const other = Endpoint(kind: EndpointKind.direct, url: 'ws://192.168.2.1');
+
+    testWidgets('连续失败时没有在飞的候选，不必等两个错开间隔', (tester) async {
+      final transport = build(
+        [direct, other, relay],
+        failing: {direct.url, other.url},
+        dialStagger: stagger,
+      );
+      final connecting = transport.connect();
+      await tester.pump();
+      expect(log, [direct, other, relay]);
+      expect(transport.activeEndpoint, relay);
+      await connecting;
+      await transport.close();
+    });
+
+    testWidgets('仍有未决连接时保留间隔，最后一条失败才提前拨号', (tester) async {
+      final first = Completer<void>();
+      final transport = build(
+        [direct, other, relay],
+        gates: {direct.url: first.future},
+        failing: {direct.url, other.url},
+        dialStagger: stagger,
+      );
+      final connecting = transport.connect();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 249));
+      expect(log, [direct]);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(log, [direct, other]);
+      expect(created[other.url]!.closed, isTrue);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(log, [direct, other], reason: '第一条仍可能成功');
+      first.complete();
+      await tester.pump();
+      expect(log, [direct, other, relay]);
+      await connecting;
+      await tester.pump(stagger);
+      expect(log, hasLength(3), reason: '已取消的计时器不能重复发起连接');
+      await transport.close();
+    });
+
+    testWidgets('首选成功后取消调度，不留下待执行的拨号计时器', (tester) async {
+      final transport = build([direct, relay], dialStagger: stagger);
+      await transport.connect();
+      expect(log, [direct]);
+      await transport.close();
+    });
+
     test('两条死端点不再拖累：慢的那条还在飞时，赢家已经返回', () async {
       const dead1 = Endpoint(kind: EndpointKind.direct, url: 'ws://dead-1:1');
       const dead2 = Endpoint(kind: EndpointKind.direct, url: 'ws://dead-2:1');

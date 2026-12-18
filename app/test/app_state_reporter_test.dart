@@ -119,9 +119,18 @@ void main() {
   });
 
   group('客户端是现取的，不是持着的', () {
+    testWidgets('装配期间退到后台，新客户端启动前补报，前台不重复上报', (tester) async {
+      final client = _RecordingClient();
+      final reporter = AppStateReporter(() => client);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      reporter.syncBackground();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      reporter.syncBackground();
+      expect(client.states, [AppState.background]);
+    });
+
     testWidgets('启动过程里没有客户端：跳过，不抛', (tester) async {
-      // 装配点的 `_app` 在 `_boot` 完成前是 null。客户端自己的初相就是
-      // foreground，而移动端冷启动必然在前台，所以跳过与"报 foreground"等价。
+      // 装配完成前没有客户端，由启动时的 syncBackground 补报。
       final reporter = AppStateReporter(() => null);
       WidgetsBinding.instance.addObserver(reporter);
       addTearDown(() => WidgetsBinding.instance.removeObserver(reporter));

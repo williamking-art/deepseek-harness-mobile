@@ -41,6 +41,7 @@
 | 右抽屉开 / 关 | 同一 `Scaffold` 的 `onEndDrawerChanged` |
 | 底部 sheet 开 / 合 | `ui/dsh_sheet.dart` 的 `showDshSheet` |
 | 锚定浮层开 / 合 | `ui/dsh_popover.dart` 的 `showDshPopover` |
+| 切换会话 | `ui/chat_page.dart` 用会话 ID 标识输入栏，切换时释放原输入框焦点。同一会话刷新沿用输入框 |
 | 设置页 / 用量页 push · pop | `ui/chat_page.dart` 的 `openFromDrawer`（外层只给 route） |
 
 ### 2.1 抽屉先收、再 push

@@ -2,8 +2,8 @@
 ///
 /// 两条规则：
 ///
-/// 1. **仅在前台且连接空闲时每 60 s 发一次心跳**；任一方向有帧时不额外发，切后台即停
-///    （§9）。60 s 这个值的依据是 RFC 5382 REQ-5 与 SIGCOMM 2011 的运营商级实测对照。
+/// 1. **连接空闲 60 s 发一次心跳**，任一方向有帧时不额外发。普通后台断链即停，
+///    Android 前台服务保活时沿用相同规则（§9、§13）。
 /// 2. **半开判据：`serving` 期间任一方向连续 2 个心跳周期无任何帧 → 视为断开，重连**
 ///    （§2.2）。TCP 半开连接不会报错 —— 写进去没人管、也没有 FIN，只有靠这个判据发现，
 ///    否则用户会看到「连着但什么都收不到」。
@@ -92,6 +92,13 @@ class Keepalive {
 
   /// 距离上一次帧过了多久。
   int silentFor(int now) => _lastFrameAt == null ? 0 : now - _lastFrameAt!;
+
+  /// 空闲满一个周期才可能发探针。发出后若收到新帧，下一次探针最早也在
+  /// 一个周期之后，因此最多睡一个周期，醒来再按实际帧时间修正剩余等待。
+  int nextCheckInMs(int now) {
+    final deadline = _pingedInThisIdle ? _halfOpenAfterMs : _heartbeatMs;
+    return (deadline - silentFor(now)).clamp(1, _heartbeatMs);
+  }
 
   /// 半开阈值（毫秒）。自检与测试用。
   int get halfOpenAfterMs => _halfOpenAfterMs;

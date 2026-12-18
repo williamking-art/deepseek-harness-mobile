@@ -17,10 +17,14 @@ import 'package:flutter_test/flutter_test.dart';
 class _MemorySecure implements SecureStore {
   final Map<String, String> values = <String, String>{};
   int writes = 0;
+  int reads = 0;
   int deletes = 0;
 
   @override
-  Future<Map<String, String>> readAll() async => Map<String, String>.of(values);
+  Future<Map<String, String>> readAll() async {
+    reads++;
+    return Map<String, String>.of(values);
+  }
 
   @override
   Future<void> write(String key, String value) async {
@@ -175,6 +179,33 @@ void main() {
   });
 
   group('切换：列表 / activate / 名字缓存（多机第 4 步）', () {
+    test('启动只读一次，点名读取不改当前槽，缺失时不猜其它电脑', () async {
+      final secure = _MemorySecure();
+      final store = PairingStore(secure);
+      await store.save(_credentials(hostA));
+      await store.save(_credentials(hostB));
+      await store.saveHostName(hostA, '电脑 A');
+      await store.saveCustomName(hostA, '书房');
+      await store.markConnected(hostA);
+      final before = secure.reads;
+      final boot = await store.loadWithHosts();
+      expect(secure.reads - before, 1);
+      _expectSameCredentials(boot.credentials!, _credentials(hostB));
+      expect(boot.hosts.map((h) => h.hostId), [hostB, hostA]);
+      expect(boot.hosts.last.name, '电脑 A');
+      expect(boot.hosts.last.customName, '书房');
+      expect(boot.hosts.last.lastConnectedAt, isNotNull);
+      expect(boot.hosts.first.customName, isNull);
+      expect(boot.hosts.first.lastConnectedAt, isNull);
+      final named = await store.loadWithHosts(hostId: hostA);
+      _expectSameCredentials(named.credentials!, _credentials(hostA));
+      expect(named.hosts.first.hostId, hostB);
+      secure.values.remove(PairingStore.slotKey(hostB, 'device_token'));
+      final incomplete = await store.loadWithHosts();
+      expect(incomplete.credentials, isNull);
+      expect(incomplete.hosts.single.hostId, hostA);
+    });
+
     test('hosts()：只列能用的槽，当前那台排最前', () async {
       final secure = _MemorySecure();
       final store = PairingStore(secure);

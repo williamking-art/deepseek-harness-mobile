@@ -290,6 +290,16 @@ void main() {
   });
 
   group('草稿：按会话、旁路写、防抖', () {
+    test('同批多个会话的草稿在 flush 完成前切回也能读到新值', () async {
+      await ui.setSessionDraft('b', '旧值');
+      ui.noteDraft('a', '第一条');
+      ui.noteDraft('b', '最新输入');
+      final flushing = ui.flushDrafts();
+      expect(await ui.sessionDraftOf('b'), '最新输入');
+      await flushing;
+      expect(await ui.sessionDraftOf('a'), '第一条');
+    });
+
     test('写进去的是 JSON（形状照 DraftSnapshot），读回来是正文', () async {
       await ui.setSessionDraft('sid-1', '你好');
       expect(

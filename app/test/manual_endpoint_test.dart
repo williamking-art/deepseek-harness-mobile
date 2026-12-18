@@ -52,6 +52,8 @@ class _BareClient extends FakeSyncClient {
 void main() {
   testWidgets('连接 sheet 有「手动填写电脑地址」这一行（带"不自动连"的说明）', (tester) async {
     var tapped = 0;
+    final app = AppModel(client: _BareClient());
+    addTearDown(app.dispose);
     await tester.pumpWidget(
       MaterialApp(
         theme: DshTheme.dark(),
@@ -61,8 +63,7 @@ void main() {
               child: TextButton(
                 onPressed: () => showConnectionActionsSheet(
                   context,
-                  // `ConnectionSummary` 是记录（`({line, note})`），不是类。
-                  connection: (line: '我的电脑', note: null),
+                  app: app,
                   onRePair: () {},
                   onManualEndpoint: () => tapped += 1,
                 ),

@@ -23,6 +23,7 @@ import 'package:dsh_mobile/model/send_mode.dart';
 import 'package:dsh_mobile/theme/dsh_icons.dart';
 import 'package:dsh_mobile/theme/dsh_theme.dart';
 import 'package:dsh_mobile/ui/chat_page.dart';
+import 'package:dsh_mobile/ui/connection_summary_block.dart';
 import 'package:dsh_mobile/ui/dsh_app_bar.dart';
 import 'package:dsh_mobile/ui/dsh_composer.dart';
 import 'package:dsh_mobile/ui/dsh_state_dot.dart';
@@ -206,6 +207,83 @@ Widget _wrap(
 );
 
 void main() {
+  testWidgets('同会话刷新保留阅读位置，切换长对话从最新一条开始', (tester) async {
+    final app = AppModel(client: FakeClient());
+    addTearDown(app.dispose);
+    for (final sid in ['a', 'b']) {
+      app.seedForTest(
+        sid: sid,
+        title: sid,
+        updatedAt: 1,
+        items: [
+          for (var i = 1; i <= 60; i++)
+            MessageItem(
+              itemId: 'm:$i',
+              seq: i,
+              updatedAt: 1,
+              role: MessageRole.user,
+              text: '$sid-$i',
+            ),
+        ],
+      );
+    }
+    await app.openSession('a');
+    await tester.pumpWidget(_wrap(app));
+    await tester.pumpAndSettle();
+    ScrollController scroll() => tester
+        .widget<ListView>(
+          find.byWidgetPredicate((w) => w is ListView && w.reverse),
+        )
+        .controller!;
+    scroll().jumpTo(600);
+    await tester.pumpAndSettle();
+    await app.openSession('a');
+    await tester.pumpAndSettle();
+    expect(scroll().offset, 600);
+    await app.openSession('b');
+    await tester.pumpAndSettle();
+    expect(scroll().offset, 0);
+    expect(find.text('b-60'), findsOneWidget);
+    scroll().jumpTo(600);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('上一条'));
+    await tester.pumpAndSettle();
+    final earlier = scroll().offset;
+    expect(earlier, greaterThan(600));
+    await tester.tap(find.byTooltip('上一条'));
+    await tester.pumpAndSettle();
+    expect(scroll().offset, greaterThan(earlier));
+    await tester.tap(find.byTooltip('下一条'));
+    await tester.pumpAndSettle();
+    expect(scroll().offset, closeTo(earlier, 0.1));
+  });
+
+  testWidgets('连接面板打开期间实时展示断线重连和恢复', (tester) async {
+    final client = _StatefulFakeClient();
+    final app = AppModel(client: client);
+    addTearDown(app.dispose);
+    await app.start();
+    await tester.pumpWidget(_wrap(app));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(DshStateDot).first);
+    await tester.pumpAndSettle();
+    final panel = find.byType(ConnectionSummaryBlock);
+    expect(panel, findsOneWidget);
+    client.emit(ConnectionState.backoff);
+    await tester.pump();
+    await tester.pump();
+    expect(
+      find.descendant(of: panel, matching: find.text('重连中…')),
+      findsOneWidget,
+    );
+    client.emit(ConnectionState.serving);
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: panel, matching: find.text('已连接')),
+      findsOneWidget,
+    );
+  });
+
   group('主营是聊天页（照原型的信息架构）', () {
     testWidgets('没配对时也显示聊天页，不是"把界面换成配对页"', (tester) async {
       // 守的是一个设计错误：早先的写法是"没配对就把整个界面换成配对页"，
@@ -1007,6 +1085,7 @@ void main() {
     Widget page({String? notice}) => MaterialApp(
       theme: DshTheme.dark(),
       home: PairingPage(
+        onSave: (_) async {},
         onPaired: (_) async {},
         send: send,
         transportFor: transportFor,

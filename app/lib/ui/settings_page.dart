@@ -31,6 +31,7 @@ import 'package:flutter/services.dart';
 
 import '../core/app_update.dart';
 import '../core/endpoint.dart';
+import '../core/error_log.dart';
 import '../data/app_model.dart';
 import '../model/agent_preset.dart';
 import '../model/appearance.dart';
@@ -40,14 +41,15 @@ import '../model/permission.dart';
 import '../model/preferences.dart';
 import '../model/send_mode.dart';
 import '../model/theme_mode.dart';
+import '../platform/updater.dart';
 import '../theme/dsh_colors.dart';
 import '../theme/dsh_icons.dart';
+import '../wire/reading.dart';
 import 'add_endpoint_dialog.dart';
 import 'connection_summary_block.dart';
 import 'dsh_app_bar.dart';
 import 'dsh_sheet.dart';
 import 'dsh_toast.dart';
-import '../platform/updater.dart';
 
 /// 设置页（从抽屉底栏「设置」 push 进来）。
 class SettingsPage extends StatelessWidget {
@@ -60,6 +62,12 @@ class SettingsPage extends StatelessWidget {
     required this.hasWallpaper,
     required this.onPickWallpaper,
     required this.onClearWallpaper,
+    this.errorLog,
+    this.autoUploadEnabled = false,
+    this.lastUploadedAtMs,
+    this.lastUploadError,
+    this.onUploadErrorLog,
+    this.onClearErrorLog,
   });
 
   final AppModel app;
@@ -88,6 +96,24 @@ class SettingsPage extends StatelessWidget {
 
   /// 去掉壁纸。
   final Future<void> Function() onClearWallpaper;
+
+  /// 本地收集的诊断/报错日志。
+  final ErrorLog? errorLog;
+
+  /// 是否已开启自动上传至自建接收端。
+  final bool autoUploadEnabled;
+
+  /// 最近一次自动/手动上报时间戳（ms）。
+  final int? Function()? lastUploadedAtMs;
+
+  /// 最近一次上报失败原因。
+  final String? Function()? lastUploadError;
+
+  /// 手动立即上传待上报日志。
+  final Future<bool> Function()? onUploadErrorLog;
+
+  /// 清空本地诊断日志。
+  final Future<void> Function()? onClearErrorLog;
 
   @override
   Widget build(BuildContext context) {
@@ -129,13 +155,7 @@ class SettingsPage extends StatelessWidget {
             // 点一下换一条并直接连（会断当前连接），右边图标只重连。
             // 下面的队列只管排序与管理，点行不再触发重拨。
             ConnectionSummaryBlock(
-              connection: connectionSummary(
-                state: app.connection,
-                active: app.activeEndpoint,
-                endpoints: app.endpoints,
-                attemptOf: app.attemptOf,
-                userDisconnected: app.userDisconnected,
-              ),
+              connection: app.currentConnectionSummary,
               onTap: () => pickEndpointToConnect(context, app),
               onReconnect: () => reconnectNow(context, app),
               reconnecting: app.connection == ConnectionStateView.connecting,
@@ -350,6 +370,11 @@ class SettingsPage extends StatelessWidget {
               value: connectionLabel(app.connection),
               onTap: null,
             ),
+            if (errorLog != null)
+              _ErrorLogPrefRow(
+                log: errorLog!,
+                onTap: () => unawaited(_openErrorLog(context)),
+              ),
           ],
         ),
       ),
@@ -407,6 +432,24 @@ class SettingsPage extends StatelessWidget {
     await Clipboard.setData(ClipboardData(text: text));
     if (!context.mounted) return;
     DshToast.show(context, '已复制');
+  }
+
+  Future<void> _openErrorLog(BuildContext context) async {
+    final log = errorLog;
+    if (log == null) return;
+    await showDshSheet<void>(
+      context: context,
+      title: '诊断与报错日志',
+      body: _ErrorLogSheet(
+        log: log,
+        app: app,
+        autoUploadEnabled: autoUploadEnabled,
+        lastUploadedAtMs: lastUploadedAtMs,
+        lastUploadError: lastUploadError,
+        onUpload: onUploadErrorLog,
+        onClear: onClearErrorLog,
+      ),
+    );
   }
 
   /// 查一次更新并给回执。有新版弹窗下载安装，无新版 Toast 回执。
@@ -1329,5 +1372,312 @@ class _AddEndpointButton extends StatelessWidget {
     await app.addManualEndpoint(added.endpoint);
     if (!context.mounted) return;
     DshToast.show(context, '已添加，下次重连会试它');
+  }
+}
+
+class _ErrorLogPrefRow extends StatefulWidget {
+  const _ErrorLogPrefRow({required this.log, required this.onTap});
+
+  final ErrorLog log;
+  final VoidCallback onTap;
+
+  @override
+  State<_ErrorLogPrefRow> createState() => _ErrorLogPrefRowState();
+}
+
+class _ErrorLogPrefRowState extends State<_ErrorLogPrefRow> {
+  void _onChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.log.addListener(_onChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.log.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final count = widget.log.length;
+    return _PrefRow(
+      icon: 'warning',
+      label: '诊断与报错日志',
+      value: count == 0 ? '无报错' : '$count 条记录',
+      onTap: widget.onTap,
+    );
+  }
+}
+
+class _ErrorLogSheet extends StatefulWidget {
+  const _ErrorLogSheet({
+    required this.log,
+    required this.app,
+    required this.autoUploadEnabled,
+    this.lastUploadedAtMs,
+    this.lastUploadError,
+    this.onUpload,
+    this.onClear,
+  });
+
+  final ErrorLog log;
+  final AppModel app;
+  final bool autoUploadEnabled;
+  final int? Function()? lastUploadedAtMs;
+  final String? Function()? lastUploadError;
+  final Future<bool> Function()? onUpload;
+  final Future<void> Function()? onClear;
+
+  @override
+  State<_ErrorLogSheet> createState() => _ErrorLogSheetState();
+}
+
+class _ErrorLogSheetState extends State<_ErrorLogSheet> {
+  bool _busy = false;
+  final Set<String> _expandedIds = <String>{};
+
+  void _onChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.log.addListener(_onChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.log.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  Future<void> _copyReport() async {
+    final report = widget.log.formatTextReport(
+      appVersion: kAppVersion,
+      dshVersion: widget.app.dshVersion,
+      connectionState: connectionLabel(widget.app.connection),
+      connectionDiagnosis: widget.app.connectionDiagnosis,
+      wireBadCount: WireDiagnostics.badCount,
+    );
+    await Clipboard.setData(ClipboardData(text: report));
+    if (!mounted) return;
+    DshToast.show(context, '已复制完整诊断报告');
+  }
+
+  Future<void> _upload() async {
+    final fn = widget.onUpload;
+    if (fn == null || _busy) return;
+    setState(() => _busy = true);
+    try {
+      final ok = await fn();
+      if (!mounted) return;
+      DshToast.show(
+        context,
+        ok ? '报错日志已上传' : '上传失败，请稍后再试',
+        kind: ok ? DshToastKind.info : DshToastKind.error,
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _clear() async {
+    final fn = widget.onClear;
+    if (fn != null) {
+      await fn();
+    } else {
+      widget.log.clear();
+    }
+    if (!mounted) return;
+    DshToast.show(context, '已清空本地报错日志');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.dshColors;
+    final entries = widget.log.entries.reversed.toList(growable: false);
+    final pending = widget.log.pendingUpload.length;
+    final uploadedAt = widget.lastUploadedAtMs?.call();
+    final uploadError = widget.lastUploadError?.call();
+    String uploadHint;
+    if (!widget.autoUploadEnabled) {
+      uploadHint = '仅本地收集（未配置自动上传地址）';
+    } else if (uploadedAt != null) {
+      final t = DateTime.fromMillisecondsSinceEpoch(uploadedAt);
+      final ts =
+          '${t.hour.toString().padLeft(2, '0')}:'
+          '${t.minute.toString().padLeft(2, '0')}:'
+          '${t.second.toString().padLeft(2, '0')}';
+      uploadHint = '最近上传 $ts（待传 $pending 条）';
+    } else {
+      uploadHint = '自动上传已开启（有报错将后台上报）';
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: EdgeInsets.only(
+            bottom: uploadError != null && uploadError.isNotEmpty ? 4 : 10,
+          ),
+          child: Text(
+            '$uploadHint · 协议异常 ${WireDiagnostics.badCount}',
+            style: TextStyle(fontSize: 12, color: c.labelSecondary),
+          ),
+        ),
+        if (uploadError != null && uploadError.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Text(
+              '最近上报失败：$uploadError',
+              style: TextStyle(fontSize: 11.5, color: c.stateError),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              onPressed: _copyReport,
+              icon: DshIcon('copy', size: 14, color: c.labelPrimary),
+              label: const Text('复制报告'),
+            ),
+            if (widget.autoUploadEnabled && widget.onUpload != null)
+              OutlinedButton.icon(
+                onPressed: _busy ? null : _upload,
+                icon: DshIcon('refresh', size: 14, color: c.accentBlue),
+                label: Text(_busy ? '上传中…' : '立即上传'),
+              ),
+            if (entries.isNotEmpty)
+              OutlinedButton.icon(
+                onPressed: _clear,
+                icon: DshIcon('trash', size: 14, color: c.stateError),
+                label: Text('清空', style: TextStyle(color: c.stateError)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (entries.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 24),
+            child: Center(
+              child: Text(
+                '暂无异常或报错记录',
+                style: TextStyle(fontSize: 13, color: c.labelTertiary),
+              ),
+            ),
+          )
+        else
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 360),
+            child: ListView.separated(
+              shrinkWrap: true,
+              itemCount: entries.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 8),
+              itemBuilder: (context, index) {
+                final e = entries[index];
+                final time = DateTime.fromMillisecondsSinceEpoch(e.timestampMs);
+                final hh = time.hour.toString().padLeft(2, '0');
+                final mm = time.minute.toString().padLeft(2, '0');
+                final ss = time.second.toString().padLeft(2, '0');
+                final expanded = _expandedIds.contains(e.id);
+                return InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: e.detail.isEmpty
+                      ? null
+                      : () => setState(() {
+                          if (expanded) {
+                            _expandedIds.remove(e.id);
+                          } else {
+                            _expandedIds.add(e.id);
+                          }
+                        }),
+                  child: Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: c.layer2,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: c.borderL2),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              '[${e.category}] $hh:$mm:$ss',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: e.category == 'crash'
+                                    ? c.stateError
+                                    : c.labelSecondary,
+                              ),
+                            ),
+                            if (e.count > 1)
+                              Text(
+                                ' · ×${e.count}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: c.labelTertiary,
+                                ),
+                              ),
+                            const Spacer(),
+                            if (e.uploaded)
+                              Text(
+                                '已上传',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: c.stateSuccess,
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          e.message,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: c.labelPrimary,
+                          ),
+                        ),
+                        if (expanded && e.detail.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          SelectableText(
+                            e.detail,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.labelSecondary,
+                            ),
+                          ),
+                        ] else if (e.detail.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Text(
+                              '点击查看堆栈详情',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: c.labelTertiary,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+      ],
+    );
   }
 }

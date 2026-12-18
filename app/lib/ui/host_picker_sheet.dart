@@ -76,7 +76,7 @@ class _HostListState extends State<_HostList> {
   Future<void> _rename(PairedHost host) async {
     final onRename = widget.onRename;
     if (onRename == null) return;
-    final name = await _askHostName(context, host.renameInitial);
+    final name = await askHostName(context, host.renameInitial);
     if (name == null) return; // 取消
     await onRename(host.hostId, name);
     if (!mounted) return;
@@ -92,35 +92,7 @@ class _HostListState extends State<_HostList> {
   Future<void> _confirmClearCache(PairedHost host) async {
     final onClearCache = widget.onClearCache;
     if (onClearCache == null) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (inner) => AlertDialog(
-        title: const Text('清空本地缓存'),
-        content: Text(
-          '确定清空「${host.label}」的本地缓存吗？\n\n'
-          '这会清除该电脑在此手机上的会话消息历史与游标，下次连接重新同步。手机全局设置不受影响。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(inner).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(inner).pop(true),
-            style: TextButton.styleFrom(
-              foregroundColor: context.dshColors.stateError,
-            ),
-            child: const Text('清空'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true && mounted) {
-      await onClearCache(host.hostId);
-      if (mounted) {
-        DshToast.show(context, '已清空「${host.label}」的本地缓存');
-      }
-    }
+    await confirmClearHostCache(context, host, onClearCache);
   }
 
   @override
@@ -179,34 +151,96 @@ class _HostListState extends State<_HostList> {
 }
 
 /// 问一个名字。返回 `null` = 取消；返回空串 = **清掉自定义名**（改回电脑自报的名字）。
-Future<String?> _askHostName(BuildContext context, String initial) {
-  final controller = TextEditingController(text: initial);
+Future<String?> askHostName(BuildContext context, String initial) {
   return showDialog<String>(
     context: context,
-    builder: (inner) => AlertDialog(
+    builder: (_) => _RenameHostDialog(initial: initial),
+  );
+}
+
+class _RenameHostDialog extends StatefulWidget {
+  const _RenameHostDialog({required this.initial});
+
+  final String initial;
+
+  @override
+  State<_RenameHostDialog> createState() => _RenameHostDialogState();
+}
+
+class _RenameHostDialogState extends State<_RenameHostDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initial,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
       title: const Text('给这台电脑改名'),
       content: TextField(
-        controller: controller,
+        controller: _controller,
         autofocus: true,
         maxLength: 24,
         decoration: const InputDecoration(
           hintText: '比如：办公室那台、家里台式',
           helperText: '只存在这台手机上；清空则改回电脑自报的名字',
         ),
-        onSubmitted: (v) => Navigator.of(inner).pop(v.trim()),
+        onSubmitted: (v) => Navigator.of(context).pop(v.trim()),
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(inner).pop(),
+          onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
         TextButton(
-          onPressed: () => Navigator.of(inner).pop(controller.text.trim()),
+          onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
           child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 弹出清空某台电脑本地缓存的二次确认框，并在确认后执行回调和给出提示。
+Future<bool> confirmClearHostCache(
+  BuildContext context,
+  PairedHost host,
+  Future<void> Function(String hostId) onClearCache,
+) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (inner) => AlertDialog(
+      title: const Text('清空本地缓存'),
+      content: Text(
+        '确定清空「${host.label}」的本地缓存吗？\n\n'
+        '这会清除该电脑在此手机上的会话消息历史与游标，下次连接重新同步。手机全局设置不受影响。',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(inner).pop(false),
+          child: const Text('取消'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(inner).pop(true),
+          style: TextButton.styleFrom(
+            foregroundColor: context.dshColors.stateError,
+          ),
+          child: const Text('清空'),
         ),
       ],
     ),
   );
+  if (confirmed != true || !context.mounted) return false;
+  await onClearCache(host.hostId);
+  if (context.mounted) {
+    DshToast.show(context, '已清空「${host.label}」的本地缓存');
+  }
+  return true;
 }
 
 /// "上次连接"那一格的说法。[at] 为空 = 配过但一次都没连上。

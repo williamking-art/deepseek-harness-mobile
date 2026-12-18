@@ -54,6 +54,7 @@ import '../model/image_limits.dart';
 import '../model/model_catalog.dart';
 import '../model/permission.dart';
 import '../model/preferences.dart';
+import '../model/send_mode.dart';
 import '../model/session_stats.dart';
 import '../model/subagent.dart';
 import '../model/trajectory.dart';
@@ -95,6 +96,7 @@ import 'subagent_readonly_band.dart';
 import 'subagent_tree.dart';
 import 'takeover.dart';
 import 'trajectory_page.dart';
+import 'visible_second_timer.dart';
 
 /// 会话至少露出来的高度：底部那一块（接管卡 + 输入栏 + 统计条）不许把它吃掉。
 ///
@@ -217,6 +219,17 @@ class ChatPage extends StatefulWidget {
   State<ChatPage> createState() => ChatPageState();
 }
 
+// 普通文本由 UiStateStore 接手。仅有附件或发送中的草稿需要在切走后留在页面内。
+// 见 .agents/notes/implemented/2026-12-18-chat-session-switch.md
+class _ComposerDraft {
+  String? text;
+  int edits = 0;
+  bool sending = false;
+  final attachments = <PendingAttachment>[];
+
+  bool get keep => sending || attachments.isNotEmpty;
+}
+
 /// **公开的**（不是 `_ChatPageState`）：外层要靠 `GlobalKey<ChatPageState>`
 /// 调 [ChatPageState.openDrawer] 打开抽屉 —— 抽屉归本页的 `Scaffold` 管，外层只能通过 key 够到它。
 ///
@@ -248,8 +261,10 @@ class ChatPageState extends State<ChatPage> {
   static const String _kTrajectoryView = 'trajectory';
 
   String _viewOf(String sid) => widget.app.viewOf(sid) ?? _kChatView;
-  bool _sending = false;
-  final List<PendingAttachment> _attachments = [];
+  final _inactiveDrafts = <String, _ComposerDraft>{};
+  var _draft = _ComposerDraft();
+  bool get _sending => _draft.sending;
+  List<PendingAttachment> get _attachments => _draft.attachments;
 
   /// 右抽屉是否打开。**不驱动渲染**（抽屉本体是 `Scaffold.endDrawer`，
   /// 由 Flutter 自己管开合）——它只决定右缘那条"棒棒"要不要显示，
@@ -541,8 +556,12 @@ class ChatPageState extends State<ChatPage> {
   }
 
   void _onInputChanged() {
+    // 恢复正文、移动光标和输入法选区变化都不算新输入。
+    if (_input.text == (_draft.text ?? '')) return;
+    _draft.text = _input.text;
+    _draft.edits++;
     // **旁路**记一次击键（防抖在 `UiStateStore`）：不走 `notifyListeners`。
-    final sid = widget.app.currentSid;
+    final sid = _draftSid;
     if (sid != null) widget.app.noteDraft(sid, _input.text);
     // **这里不再 `setState(() {})`**（2026-10-31）：那是"每次击键重建整棵会话树"
     // —— 这一页的 build 里含抽屉 sections、右侧面板、列表与统计条，而打字只影响
@@ -567,15 +586,21 @@ class ChatPageState extends State<ChatPage> {
     final sid = widget.app.currentSid;
     if (sid == _draftSid) return;
     final previous = _draftSid;
+    if (previous != null) {
+      if (_draft.keep) _inactiveDrafts[previous] = _draft;
+      unawaited(widget.app.flushDrafts());
+    }
     _draftSid = sid;
-    // 先把上一个会话的在途草稿写下去，再换文本。
-    if (previous != null) unawaited(widget.app.flushDrafts());
-    final draft = sid == null ? null : await widget.app.draftOf(sid);
-    if (!mounted) return;
-    if (widget.app.currentSid != sid) return; // 读盘期间又切了
-    final next = draft ?? '';
-    if (_input.text == next) return;
-    _input.text = next;
+    final draft = _inactiveDrafts.remove(sid) ?? _ComposerDraft();
+    _draft = draft;
+    // 当前帧就撤下旧会话的正文、选区与拼音组合，不能等读盘结束。
+    _input.value = TextEditingValue(text: draft.text ?? '');
+    if (sid == null || draft.text != null) return;
+    final restored = await widget.app.draftOf(sid);
+    if (!mounted || draft != _draft || draft.text != null) return;
+    final text = restored ?? '';
+    draft.text = text;
+    if (_input.text != text) _input.text = text;
   }
 
   /// 重新拉一次会话列表，失败**要说出来**。
@@ -632,7 +657,24 @@ class ChatPageState extends State<ChatPage> {
     // 不可达（GateSend 的前提就是有会话）；留着是为了让类型收窄，
     // 而不是给"没会话也能发"开一条路。
     if (sid == null) return;
-    setState(() => _sending = true);
+    final draft = _draft;
+    final edits = draft.edits;
+    final attachments = List<PendingAttachment>.of(draft.attachments);
+    final sendMode = widget.app.sendMode;
+    final mode = sendMode.wire;
+    final running = _running;
+    setState(() => draft.sending = true);
+
+    void sent() {
+      // 回执只确认提交时的版本。后续输入、后加的图片和别的会话都要保留。
+      draft.attachments.removeWhere(attachments.contains);
+      if (draft.edits != edits || text.isEmpty) return;
+      draft.text = '';
+      if (draft == _draft) _input.clear();
+      widget.app.noteDraft(sid, '');
+      unawaited(widget.app.flushDrafts());
+    }
+
     try {
       // 判据与顶栏同一个（[_subagentParentSid]）：它比"我是不是从面板走进来的"宽一档
       // —— 恢复出来的子会话（重启后直接落在子会话上）也该走这条路，
@@ -659,8 +701,7 @@ class ChatPageState extends State<ChatPage> {
         if (outcome.matched) {
           // 跑过了：结果落在命令卡上（`command/run` + `command/done` 是 DSH 的
           // 生命周期事件，随会话流到手机），所以输入框可以清。
-          // **附件不清**：命令没带它们走。
-          _input.clear();
+          sent();
           return;
         }
         // 电脑侧没有这条命令（DSH 的 `execute` 回 `undefined`）⇒ 与 Web 的输入
@@ -670,46 +711,49 @@ class ChatPageState extends State<ChatPage> {
       }
 
       final requestId = newRequestId('p');
-      // **带上发送模式**（排队 / 插话）：DSH 原生二选一，我们这边一个方法
-      // 带 `mode` 参数（`connector/src/handlers.ts` 的 `session.prompt`）。
-      // 不给这个字段时电脑侧按默认的 queue 走 —— 与本文默认值一致。
-      //
-      // **子会话走另一个方法**：对子会话直接 `session.prompt` 会被宿主拒成
-      // `internal: session "…" is owned by subagent routing`（2026-10-21 真机实测，
-      // 手机上就是一句「发送失败」）。子会话唯一的写入口是 `subagent.prompt`
-      // （契约 §5.7），参数形状与这里逐字相同。
-      //
-      // 两个方法名与参数形状都在 `app/lib/wire/rpc/` 里（`session.dart` /
-      // `subagent.dart`）——界面层不再知道线上方法的形状。
-      final content = promptContentOf(text: text, attachments: _attachments);
-      final mode = widget.app.sendMode.wire;
-      if (route == SendRoute.subagentPrompt) {
-        await sendSubagentPrompt(
-          widget.app.client,
-          sid: sid,
-          content: content,
-          mode: mode,
-          requestId: requestId,
-        );
-      } else {
-        await sendPrompt(
-          widget.app.client,
-          sid: sid,
-          content: content,
-          mode: mode,
-          requestId: requestId,
-        );
+      final content = promptContentOf(text: text, attachments: attachments);
+      final attachmentCount = attachments.where((a) => !a.isInert).length;
+      widget.app.addOptimisticPrompt(
+        sid,
+        requestId: requestId,
+        text: text,
+        attachmentCount: attachmentCount,
+        steering: running && sendMode == SendMode.steer,
+        queued: running && sendMode == SendMode.queue,
+      );
+      try {
+        if (route == SendRoute.subagentPrompt) {
+          await sendSubagentPrompt(
+            widget.app.client,
+            sid: sid,
+            content: content,
+            mode: mode,
+            requestId: requestId,
+          );
+        } else {
+          await sendPrompt(
+            widget.app.client,
+            sid: sid,
+            content: content,
+            mode: mode,
+            requestId: requestId,
+          );
+        }
+      } catch (e) {
+        widget.app.removeOptimisticPrompt(sid, requestId);
+        rethrow;
       }
-      _input.clear();
-      // 发出去 = 草稿清空（**立刻落盘**，别让防抖把"已清空"晚 300ms）。
-      widget.app.noteDraft(sid, '');
-      unawaited(widget.app.flushDrafts());
-      if (mounted) setState(() => _attachments.clear());
+      if (mounted) sent();
     } catch (error) {
       if (!mounted) return;
       DshToast.show(context, '发送失败：$error', kind: DshToastKind.error);
     } finally {
-      if (mounted) setState(() => _sending = false);
+      draft.sending = false;
+      if (mounted && draft == _draft) {
+        setState(() {});
+      } else if (!draft.keep) {
+        _inactiveDrafts.remove(sid);
+      }
     }
   }
 
@@ -791,13 +835,12 @@ class ChatPageState extends State<ChatPage> {
     final sid = widget.app.currentSid;
     // **轮组**：先按轮切开，再把"收起"那些轮里的过程条目去掉
     // （工具 / 命令 / 重试 / 压缩），只留用户那句话、正文与收口行。
-    // 运行中的一轮不可折叠 —— 组头只在轮次收口后出现
-    // （DSH 同一条：`TurnProcessNodeView.tsx:18` 在未 closed 时整行不渲染）。
+    // 运行中轮次的折叠资格与分组一起缓存，随「全部展开」设置失效。
     // **按来源同一性缓存**（见 [_derivationFor]）：这四步都是 O(条目数) 的纯派生，
     // 而流式输出一秒能触发几十次整页重建。
     final derived = _derivationFor(sid);
     final groups = derived.groups;
-    final collapsible = collapsibleTurns(groups);
+    final collapsible = derived.collapsible;
     final items = derived.visible;
     // 「助手」头画在每组第一条助手侧条目上方（用户 2026-10-23：
     // 「助手不应该是开始的时候显示吗」）。流式尾条目同理：本轮还没有任何
@@ -995,222 +1038,252 @@ class ChatPageState extends State<ChatPage> {
         ),
         child: LayoutBuilder(
           builder: (context, viewport) {
-          // **底部这一块的预算只算一次**（接管卡与候选面板从同一个数里分空间）。
-          // 键盘弹起后可用高度只剩一小半，各算各的"屏幕比例"就会叠出溢出 ——
-          // 真机 2026-10-24 抓到的那次是 `BOTTOM OVERFLOWED BY 204 PIXELS`，
-          // 接管卡的「跳过 / 提交」被顶出屏幕。
-          final budget = _BottomBudget.of(
-            viewport.maxHeight,
-            cardActive: _takeover.active != null,
-          );
-          // 输入栏的可用性只算一次（`_composerGate` 是唯一判据）。
-          final gate = _composerGate;
-          return Column(
-            children: [
-              // **没选中会话时只有「对话」一个 tab**（2026-10-19 用户原话：
-              // 「没有会话的时候对话，轨迹不用显示吧，没会话你显示没用啊」）。
-              //
-              // 轨迹页读的是**当前会话**的事件流；没有会话时它是一块空屏，
-              // 而那一格 tab 等于在说"这里有个你点不开的东西"。
-              // **选中了但还没有条目时仍然显示两个**：那时轨迹页有话说
-              // （会话刚建、事件正在来）。
-              // **新会话（blank / 首页）也不显示**（用户 2026-10-26 原话：
-              // "没有会话不用显示上面的对话轨迹"）：那时两个 tab 都无内容，
-              // hero 才是这一屏的主体。
-              if (sid != null && !widget.app.currentIsBlank)
-                DshSegmented(
-                  labels: const ['对话', '轨迹'],
-                  index: _viewOf(sid) == _kTrajectoryView ? 1 : 0,
-                  // 写的是**会话级状态**（落盘），不是页面局部字段。
-                  onChanged: (i) => unawaited(
-                    widget.app.setView(
-                      sid,
-                      i == 1 ? _kTrajectoryView : _kChatView,
+            // **底部这一块的预算只算一次**（接管卡与候选面板从同一个数里分空间）。
+            // 键盘弹起后可用高度只剩一小半，各算各的"屏幕比例"就会叠出溢出 ——
+            // 真机 2026-10-24 抓到的那次是 `BOTTOM OVERFLOWED BY 204 PIXELS`，
+            // 接管卡的「跳过 / 提交」被顶出屏幕。
+            final budget = _BottomBudget.of(
+              viewport.maxHeight,
+              cardActive: _takeover.active != null,
+            );
+            // 输入栏的可用性只算一次（`_composerGate` 是唯一判据）。
+            final gate = _composerGate;
+            return Column(
+              children: [
+                // **没选中会话时只有「对话」一个 tab**（2026-10-19 用户原话：
+                // 「没有会话的时候对话，轨迹不用显示吧，没会话你显示没用啊」）。
+                //
+                // 轨迹页读的是**当前会话**的事件流；没有会话时它是一块空屏，
+                // 而那一格 tab 等于在说"这里有个你点不开的东西"。
+                // **选中了但还没有条目时仍然显示两个**：那时轨迹页有话说
+                // （会话刚建、事件正在来）。
+                // **新会话（blank / 首页）也不显示**（用户 2026-10-26 原话：
+                // "没有会话不用显示上面的对话轨迹"）：那时两个 tab 都无内容，
+                // hero 才是这一屏的主体。
+                if (sid != null && !widget.app.currentIsBlank)
+                  DshSegmented(
+                    labels: const ['对话', '轨迹'],
+                    index: _viewOf(sid) == _kTrajectoryView ? 1 : 0,
+                    // 写的是**会话级状态**（落盘），不是页面局部字段。
+                    onChanged: (i) => unawaited(
+                      widget.app.setView(
+                        sid,
+                        i == 1 ? _kTrajectoryView : _kChatView,
+                      ),
+                    ),
+                  ),
+                Expanded(
+                  child:
+                      sid == null ||
+                          _viewOf(sid) != _kTrajectoryView ||
+                          widget.app.currentIsBlank
+                      ? _ChatTab(
+                          app: widget.app,
+                          items: items,
+                          sourceGroups: groups,
+                          sourceRevision: widget.app.items,
+                          localExpandRev: _expandRev,
+                          collapseRunning: derived.collapseRunning,
+                          // 轮组的折叠接线（见 `_mainScaffold` 里那段注释）。
+                          collapsibleTurns: collapsible,
+                          isTurnExpanded: (turn) =>
+                              _turnExpanded(sid, turn, groups),
+                          onToggleTurn: (turn, expanded) =>
+                              _toggleTurn(sid, turn, expanded),
+                          hasExpandedRunningTurn:
+                              widget.app.transcriptView !=
+                                  TranscriptView.fullyOpen &&
+                              groups.any(
+                                (g) =>
+                                    !g.closed &&
+                                    g.turn != null &&
+                                    _turnOpen[sid ?? '']?[g.turn!] == true,
+                              ),
+                          onCollapseRunningTurns: () {
+                            setState(() {
+                              final map = _turnOpen[sid ?? ''];
+                              for (final g in groups) {
+                                if (!g.closed && g.turn != null) {
+                                  map?.remove(g.turn!);
+                                }
+                              }
+                              _expandRev += 1;
+                            });
+                          },
+                          headAt: headAt,
+                          liveShowHead: liveShowHead,
+                          paired: widget.paired,
+                          autoOpenToolDetail: _autoOpenToolDetail,
+                          isBlank: widget.app.currentIsBlank,
+                          // hero 的两枚 chip 都要开 sheet / 建会话，所以**由页面层建**
+                          // （`_ChatTab` 是纯展示的，拿不到那些方法）。
+                          hero: _buildHero(),
+                          onOpenDrawer: widget.onOpenDrawer,
+                          onRefreshSessions: _refreshSessions,
+                          onOpenSession: widget.onOpenSession ?? (_) {},
+                          onConnect: widget.onConnect,
+                          // 已配对时给空态一条"重新配对"的出路（议题 3，1 步直达）。
+                          onRePair: widget.paired ? widget.onRePair : null,
+                        )
+                      : _TrajectoryTab(
+                          app: widget.app,
+                          onTapTurn: _showTraceSheet,
+                          onTapSegment: _showSegmentSheet,
+                        ),
+                ),
+                // ---- 底部：接管卡 + 输入栏 + 统计条 ----
+                Container(
+                  // **`bgBase`，不是 `sidebar`**（2026-10-20 修）。
+                  //
+                  // 用户反馈："下面有一块都没覆盖"。实测（深色，`x=30` 竖向）：
+                  // 页面 `#151517` 到 `y=2341`，**`y=2343` 起到底边是 `#1B1B1C`**
+                  // —— 正好是 `c.sidebar` 的暗色值，高度 ≈ 系统导航条 + 6。
+                  //
+                  // 根因：输入栏内部（`DshComposer`）为了去掉灰带已改用 `bgBase`，
+                  // 但**外面这层包裹仍是 `sidebar`**，而它下面有一条
+                  // `padding.bottom + 6` —— 输入栏盖不到那块，就露出一条 sidebar 色。
+                  // 也就是说灰带没被"去掉"，而是被挤到了最底部一条缝里。
+                  color: c.bgBase,
+                  padding: EdgeInsets.only(
+                    bottom: MediaQuery.of(context).padding.bottom + 6,
+                  ),
+                  // **底部这一块有硬上限**（`_BottomBudget` 的 `blockMax`）：
+                  // 它和消息列表在同一个 `Column` 里，而消息列表是 `Expanded` ——
+                  // 不设上限时键盘一弹就会溢出（真机 `h1-typed.png`）。
+                  // 上限之内**接管卡先让位**：它是 `Flexible`，主体自己滚、动作行恒可见；
+                  // 队列条 / 输入栏 / 统计条是固定件，永远整块可见。
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: budget.blockMax),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // **接管卡在输入栏上方**：它接管的是"下一步做什么"，
+                        // 而输入栏仍然是最后一行（用户随时能看到自己在哪打字）。
+                        // 原型是把输入栏整块换掉 —— 手机上并排更省高度，
+                        // 且不会让用户以为"输入框不见了"。
+                        Flexible(
+                          child: TakeoverPanel(controller: _takeover),
+                        ), // **排队条**（DSH Web 的 `conversation.input.dock` 槽里的
+                        // QueueDock）：会话正在跑时发出去的消息排进下一个轮次，
+                        // 这里列出来并可编辑 / 删除 / 插话。空队列整条不占位。
+                        if (_subagentReadOnlyReason == null && sid != null)
+                          QueueDock(
+                            app: widget.app,
+                            sid: sid,
+                            running: _running,
+                          ),
+                        // **连接瞬间就该看见"还有子智能体在跑"**：一进入这个会话页
+                        // 就有这一行（不点进右抽屉也能知道），点它落到子智能体面板。
+                        // 数据是行里已有的两样（父行 `subagentCatalog` × 子行 running），
+                        // 公式照桌面 `tree.ts:381-386`，没有第二个真值。
+                        if (sid != null &&
+                            widget.app.runningChildrenOf(sid) > 0)
+                          _SubagentRunningLine(
+                            count: widget.app.runningChildrenOf(sid),
+                            onTap: () => _openSidePanel(SidePanel.subs),
+                          ),
+                        // 一次性 / 模式未知的子会话：**整条输入栏换成只读状态框**
+                        // （DSH 的 `SubagentReadOnlyComposer`，同一个判据）。
+                        if (_subagentReadOnlyReason != null)
+                          SubagentReadOnlyBand(reason: _subagentReadOnlyReason!)
+                        else
+                          // **只重画输入栏**：文字变化（打字 / 拼音上屏 / 候选面板）
+                          // 只影响这一块，不该把整页带起来（2026-10-31）。
+                          ListenableBuilder(
+                            listenable: _input,
+                            builder: (context, _) => DshComposer(
+                              key: ValueKey(sid),
+                              controller: _input,
+                              attachments: _attachments,
+                              // 候选菜单的名单来自电脑侧（`repo.info.commands`）——
+                              // 手机侧不抄第二份（契约 §5.7 的 `repo.info` 行）。
+                              slashCommands: widget.app.slashCommands,
+                              // **面板的高度上限来自底部预算**：不是屏幕的一个比例，
+                              // 而是"输入卡上方真正剩下的空间"（扣除输入栏固定件、
+                              // 统计条，接管卡在场时再扣它那两行）。
+                              panelMaxHeight: budget.panelMax,
+                              // `@` 候选：能力位与处理器都来自电脑侧（`repo.info.caps.references`
+                              // 与 `refs.files` / `refs.sessions`）。老连接器 ⇒ 能力位 false ⇒
+                              // 面板整块不出现（不是显示一个永远空的列表）。
+                              mentionsEnabled: widget.app.mentionsAvailable,
+                              onQueryMentions: widget.app.mentionsAvailable
+                                  ? widget.app.queryMentions
+                                  : null,
+                              // 模型名与推理等级：**从真投影来**（见 `_modelLabel`）。
+                              // 推理等级同样不写死：模型自带 effort 时显示它，否则显示"默认"。
+                              modelName: _modelLabel,
+                              reasoningLabel: _reasoningLabel,
+                              modelBusy: _switchingModel,
+                              access: permissionChipOf(
+                                value: widget.app.permissionValue,
+                                catalog: widget.app.permissionCatalog,
+                              ),
+                              sendMode: widget.app.sendMode,
+                              sending: _sending,
+                              // **整条输入栏是否活着**（chip / 候选面板 / 附件都跟它走）：
+                              // 只有"被挡"才锁。**"正文空"不锁** —— 桌面 `empty` 只禁主键，
+                              // 而 `inert`（无会话 / blank 无工作区）才锁整条
+                              // （`InputBar.tsx:154,343` + `ConversationContent.tsx:142`）。
+                              //
+                              // 2026-10-27 这条被用例抓过一次：把 `enabled` 直接接成
+                              // "能发/能停"，于是空草稿时模型与权限 chip 全灰，
+                              // 用户在打字**之前**根本选不了模型。
+                              enabled: gate is! ComposerGateBlocked,
+                              // **hero 上换一套占位文案**（DSH 的 `placeholder.hero`，
+                              // `locales.ts:23`）：那一屏的动作是"开一个新任务"。
+                              // 只在真的显示了 hero 时才换 —— 与 `_ChatTab` 用同一个判据，
+                              // 免得出现"文案说开新任务、屏幕却是空态"。
+                              //
+                              // **被挡时用门槛给的那句**（桌面把占位文案换成
+                              // `blocked.reason` / "选择工作区"，`ConversationContent.tsx:152,160`）：
+                              // 用户不用点就知道缺什么。
+                              hintText:
+                                  gate is ComposerGateBlocked &&
+                                      gate.replacesPlaceholder
+                                  ? gate.sentence
+                                  : _heroVisible
+                                  ? kComposerHintHero
+                                  : kComposerHintDefault,
+                              // 运行中且没有草稿时，主键是"停止"（照 Web 的 primaryStops）。
+                              running: _running,
+                              onStop: _stop,
+                              onSend: _send,
+                              onAttach: _showAttachSheet,
+                              onPickModel: _showModelSheet,
+                              // 那枚"思考"chip 之前**没有接线**（`onPressed` 为 null，
+                              // 点了没反应 —— 2026-10-26 用户反馈）。
+                              onPickReasoning: _showReasoningSheet,
+                              onPickAccess: _showAccessSheet,
+                              onRemoveAttachment: (item) =>
+                                  setState(() => _attachments.remove(item)),
+                            ),
+                          ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          child: DshStatsBar(
+                            // **三条都从真投影来**（`session.projections` 的
+                            // `sessionStats` / `tokenUsage` / `contextPressure`）。
+                            // 2026-10-15 之前这里是写死的 `第 1 轮 · N 步` /
+                            // `302K · 缓存 0%` / `3%` —— 与电脑侧毫无关系，
+                            // 而用户无法分辨哪个是真的。**拿不到就整条不显示**，
+                            // 不猜一个数字把"看起来连着"当成"连着"。
+                            turnText: _turnText,
+                            usageText: _usageText,
+                            contextPercent: _contextPercent,
+                            // 三个统计各自弹一个 sheet（原型 `sheet-stats` /
+                            // `sheet-usage` / `sheet-context`）。
+                            onTapTurn: _showStatsSheet,
+                            onTapUsage: _showUsageSheet,
+                            onTapContext: _showContextSheet,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
-              Expanded(
-                child:
-                    sid == null ||
-                        _viewOf(sid) != _kTrajectoryView ||
-                        widget.app.currentIsBlank
-                    ? _ChatTab(
-                        app: widget.app,
-                        items: items,
-                        // 轮组的折叠接线（见 `_mainScaffold` 里那段注释）。
-                        collapsibleTurns: collapsible,
-                        isTurnExpanded: (turn) =>
-                            _turnExpanded(sid, turn, groups),
-                        onToggleTurn: (turn, expanded) =>
-                            _toggleTurn(sid, turn, expanded),
-                        headAt: headAt,
-                        liveShowHead: liveShowHead,
-                        paired: widget.paired,
-                        autoOpenToolDetail: _autoOpenToolDetail,
-                        isBlank: widget.app.currentIsBlank,
-                        // hero 的两枚 chip 都要开 sheet / 建会话，所以**由页面层建**
-                        // （`_ChatTab` 是纯展示的，拿不到那些方法）。
-                        hero: _buildHero(),
-                        onOpenDrawer: widget.onOpenDrawer,
-                        onRefreshSessions: _refreshSessions,
-                        onOpenSession: widget.onOpenSession ?? (_) {},
-                        onConnect: widget.onConnect,
-                        // 已配对时给空态一条"重新配对"的出路（议题 3，1 步直达）。
-                        onRePair: widget.paired ? widget.onRePair : null,
-                      )
-                    : _TrajectoryTab(
-                        app: widget.app,
-                        onTapTurn: _showTraceSheet,
-                        onTapSegment: _showSegmentSheet,
-                      ),
-              ),
-              // ---- 底部：接管卡 + 输入栏 + 统计条 ----
-              Container(
-                // **`bgBase`，不是 `sidebar`**（2026-10-20 修）。
-                //
-                // 用户反馈："下面有一块都没覆盖"。实测（深色，`x=30` 竖向）：
-                // 页面 `#151517` 到 `y=2341`，**`y=2343` 起到底边是 `#1B1B1C`**
-                // —— 正好是 `c.sidebar` 的暗色值，高度 ≈ 系统导航条 + 6。
-                //
-                // 根因：输入栏内部（`DshComposer`）为了去掉灰带已改用 `bgBase`，
-                // 但**外面这层包裹仍是 `sidebar`**，而它下面有一条
-                // `padding.bottom + 6` —— 输入栏盖不到那块，就露出一条 sidebar 色。
-                // 也就是说灰带没被"去掉"，而是被挤到了最底部一条缝里。
-                color: c.bgBase,
-                padding: EdgeInsets.only(
-                  bottom: MediaQuery.of(context).padding.bottom + 6,
-                ),
-                // **底部这一块有硬上限**（`_BottomBudget` 的 `blockMax`）：
-                // 它和消息列表在同一个 `Column` 里，而消息列表是 `Expanded` ——
-                // 不设上限时键盘一弹就会溢出（真机 `h1-typed.png`）。
-                // 上限之内**接管卡先让位**：它是 `Flexible`，主体自己滚、动作行恒可见；
-                // 队列条 / 输入栏 / 统计条是固定件，永远整块可见。
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxHeight: budget.blockMax),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // **接管卡在输入栏上方**：它接管的是"下一步做什么"，
-                      // 而输入栏仍然是最后一行（用户随时能看到自己在哪打字）。
-                      // 原型是把输入栏整块换掉 —— 手机上并排更省高度，
-                      // 且不会让用户以为"输入框不见了"。
-                      Flexible(
-                        child: TakeoverPanel(controller: _takeover),
-                      ), // **排队条**（DSH Web 的 `conversation.input.dock` 槽里的
-                      // QueueDock）：会话正在跑时发出去的消息排进下一个轮次，
-                      // 这里列出来并可编辑 / 删除 / 插话。空队列整条不占位。
-                      if (_subagentReadOnlyReason == null && sid != null)
-                        QueueDock(app: widget.app, sid: sid, running: _running),
-                      // **连接瞬间就该看见"还有子智能体在跑"**：一进入这个会话页
-                      // 就有这一行（不点进右抽屉也能知道），点它落到子智能体面板。
-                      // 数据是行里已有的两样（父行 `subagentCatalog` × 子行 running），
-                      // 公式照桌面 `tree.ts:381-386`，没有第二个真值。
-                      if (sid != null && widget.app.runningChildrenOf(sid) > 0)
-                        _SubagentRunningLine(
-                          count: widget.app.runningChildrenOf(sid),
-                          onTap: () => _openSidePanel(SidePanel.subs),
-                        ),
-                      // 一次性 / 模式未知的子会话：**整条输入栏换成只读状态框**
-                      // （DSH 的 `SubagentReadOnlyComposer`，同一个判据）。
-                      if (_subagentReadOnlyReason != null)
-                        SubagentReadOnlyBand(reason: _subagentReadOnlyReason!)
-                      else
-                        // **只重画输入栏**：文字变化（打字 / 拼音上屏 / 候选面板）
-                        // 只影响这一块，不该把整页带起来（2026-10-31）。
-                        ListenableBuilder(
-                          listenable: _input,
-                          builder: (context, _) => DshComposer(
-                            controller: _input,
-                            attachments: _attachments,
-                            // 候选菜单的名单来自电脑侧（`repo.info.commands`）——
-                            // 手机侧不抄第二份（契约 §5.7 的 `repo.info` 行）。
-                            slashCommands: widget.app.slashCommands,
-                            // **面板的高度上限来自底部预算**：不是屏幕的一个比例，
-                            // 而是"输入卡上方真正剩下的空间"（扣除输入栏固定件、
-                            // 统计条，接管卡在场时再扣它那两行）。
-                            panelMaxHeight: budget.panelMax,
-                            // `@` 候选：能力位与处理器都来自电脑侧（`repo.info.caps.references`
-                            // 与 `refs.files` / `refs.sessions`）。老连接器 ⇒ 能力位 false ⇒
-                            // 面板整块不出现（不是显示一个永远空的列表）。
-                            mentionsEnabled: widget.app.mentionsAvailable,
-                            onQueryMentions: widget.app.mentionsAvailable
-                                ? widget.app.queryMentions
-                                : null,
-                            // 模型名与推理等级：**从真投影来**（见 `_modelLabel`）。
-                            // 推理等级同样不写死：模型自带 effort 时显示它，否则显示"默认"。
-                            modelName: _modelLabel,
-                            reasoningLabel: _reasoningLabel,
-                            modelBusy: _switchingModel,
-                            access: permissionChipOf(
-                              value: widget.app.permissionValue,
-                              catalog: widget.app.permissionCatalog,
-                            ),
-                            sendMode: widget.app.sendMode,
-                            sending: _sending,
-                            // **整条输入栏是否活着**（chip / 候选面板 / 附件都跟它走）：
-                            // 只有"被挡"才锁。**"正文空"不锁** —— 桌面 `empty` 只禁主键，
-                            // 而 `inert`（无会话 / blank 无工作区）才锁整条
-                            // （`InputBar.tsx:154,343` + `ConversationContent.tsx:142`）。
-                            //
-                            // 2026-10-27 这条被用例抓过一次：把 `enabled` 直接接成
-                            // "能发/能停"，于是空草稿时模型与权限 chip 全灰，
-                            // 用户在打字**之前**根本选不了模型。
-                            enabled: gate is! ComposerGateBlocked,
-                            // **hero 上换一套占位文案**（DSH 的 `placeholder.hero`，
-                            // `locales.ts:23`）：那一屏的动作是"开一个新任务"。
-                            // 只在真的显示了 hero 时才换 —— 与 `_ChatTab` 用同一个判据，
-                            // 免得出现"文案说开新任务、屏幕却是空态"。
-                            //
-                            // **被挡时用门槛给的那句**（桌面把占位文案换成
-                            // `blocked.reason` / "选择工作区"，`ConversationContent.tsx:152,160`）：
-                            // 用户不用点就知道缺什么。
-                            hintText:
-                                gate is ComposerGateBlocked &&
-                                    gate.replacesPlaceholder
-                                ? gate.sentence
-                                : _heroVisible
-                                ? kComposerHintHero
-                                : kComposerHintDefault,
-                            // 运行中且没有草稿时，主键是"停止"（照 Web 的 primaryStops）。
-                            running: _running,
-                            onStop: _stop,
-                            onSend: _send,
-                            onAttach: _showAttachSheet,
-                            onPickModel: _showModelSheet,
-                            // 那枚"思考"chip 之前**没有接线**（`onPressed` 为 null，
-                            // 点了没反应 —— 2026-10-26 用户反馈）。
-                            onPickReasoning: _showReasoningSheet,
-                            onPickAccess: _showAccessSheet,
-                            onRemoveAttachment: (item) =>
-                                setState(() => _attachments.remove(item)),
-                          ),
-                        ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        child: DshStatsBar(
-                          // **三条都从真投影来**（`session.projections` 的
-                          // `sessionStats` / `tokenUsage` / `contextPressure`）。
-                          // 2026-10-15 之前这里是写死的 `第 1 轮 · N 步` /
-                          // `302K · 缓存 0%` / `3%` —— 与电脑侧毫无关系，
-                          // 而用户无法分辨哪个是真的。**拿不到就整条不显示**，
-                          // 不猜一个数字把"看起来连着"当成"连着"。
-                          turnText: _turnText,
-                          usageText: _usageText,
-                          contextPercent: _contextPercent,
-                          // 三个统计各自弹一个 sheet（原型 `sheet-stats` /
-                          // `sheet-usage` / `sheet-context`）。
-                          onTapTurn: _showStatsSheet,
-                          onTapUsage: _showUsageSheet,
-                          onTapContext: _showContextSheet,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          );
-        },
+              ],
+            );
+          },
         ),
       ),
     );
@@ -1312,6 +1385,11 @@ class ChatPageState extends State<ChatPage> {
     final key = sid ?? '';
     final manual = _turnOpen[key]?[turn];
     if (manual != null) return manual;
+    if (widget.app.transcriptView == TranscriptView.fullyOpen) return true;
+    // 运行中的轮次默认折叠（需要点开才看实时过程）。
+    for (final g in groups) {
+      if (g.turn == turn && !g.closed) return false;
+    }
     if (widget.app.collapseTiming != CollapseTiming.nextInput) return false;
     // 「下次有新消息时」：只有**最新那一轮**保持展开。用 groups.last 而不是
     // "最后一个可折的轮" —— 用户一发出下一句，上一轮就该收起来，
@@ -1353,25 +1431,31 @@ class ChatPageState extends State<ChatPage> {
   _TurnDerivation _derivationFor(String? sid) {
     final source = widget.app.items;
     final timing = widget.app.collapseTiming;
+    final collapseRunning =
+        widget.app.transcriptView != TranscriptView.fullyOpen;
     final cached = _derived;
     if (cached != null &&
         identical(cached.source, source) &&
         cached.sid == sid &&
         cached.expandRev == _expandRev &&
-        cached.timing == timing) {
+        cached.timing == timing &&
+        cached.collapseRunning == collapseRunning) {
       return cached;
     }
     final groups = buildTurnGroups(source);
     final visible = applyTurnCollapse(
       groups,
       isExpanded: (turn) => _turnExpanded(sid, turn, groups),
+      collapseRunning: collapseRunning,
     );
     final next = _TurnDerivation(
       source: source,
       sid: sid,
       expandRev: _expandRev,
       timing: timing,
+      collapseRunning: collapseRunning,
       groups: groups,
+      collapsible: collapsibleTurns(groups, includeRunning: collapseRunning),
       visible: visible,
       headAt: assistantHeadItemIds(visible),
       liveShowHead: groups.isEmpty
@@ -1532,17 +1616,7 @@ class ChatPageState extends State<ChatPage> {
       showConnectionActionsSheet(
         context,
         anchor: anchor,
-        // 「当前连接」块（连接方式选择器第 1 步）：与设置页顶部同一块、
-        // 同一套说法（`connectionSummary`）。
-        connection: connectionSummary(
-          state: widget.app.connection,
-          active: widget.app.activeEndpoint,
-          endpoints: widget.app.endpoints,
-          attemptOf: widget.app.attemptOf,
-          hint: widget.app.connectionHint,
-          detail: widget.app.busyOccupant,
-          userDisconnected: widget.app.userDisconnected,
-        ),
+        app: widget.app,
         // **换电脑**（已配对两台以上才给这一行）：装配层注入，页面只转发。
         hostSwitch: widget.hostSwitch,
         // **添加电脑**：只加不删的那条路（与「重新配对」区分开）。
@@ -1568,18 +1642,6 @@ class ChatPageState extends State<ChatPage> {
         onReconnect: () => unawaited(
           _afterCurrentSheet(() => reconnectNow(context, widget.app)),
         ),
-        // **已经给了结论才给「重试连接」**：连不上（放弃自动重连）与被另一台设备
-        // 占着，两种都是"再试一轮"的明确时机，且都**不清凭据**。
-        // 被占用走 `reconnect()`（它会清掉占用结论）；放弃走 `start()`（清退避）。
-        onRetry:
-            widget.app.connection == ConnectionStateView.gaveUp ||
-                widget.app.connection == ConnectionStateView.busy
-            ? () => unawaited(
-                widget.app.connection == ConnectionStateView.busy
-                    ? widget.app.client.reconnect()
-                    : widget.app.client.start(),
-              )
-            : null,
       ),
     );
   }
@@ -2165,24 +2227,33 @@ class ChatPageState extends State<ChatPage> {
                     'label': s.label,
                   },
               ]);
-              unawaited(showDialog<void>(
-                context: context,
-                builder: (dialogContext) => AlertDialog(
-                  title: Text(merged ? '第 ${turn.turn} 轮 · ${steps.length} 段 JSON' : '第 ${turn.turn} 轮 JSON'),
-                  content: SingleChildScrollView(
-                    child: SelectableText(
-                      raw,
-                      style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+              unawaited(
+                showDialog<void>(
+                  context: context,
+                  builder: (dialogContext) => AlertDialog(
+                    title: Text(
+                      merged
+                          ? '第 ${turn.turn} 轮 · ${steps.length} 段 JSON'
+                          : '第 ${turn.turn} 轮 JSON',
                     ),
+                    content: SingleChildScrollView(
+                      child: SelectableText(
+                        raw,
+                        style: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.of(dialogContext).pop(),
+                        child: const Text('关闭'),
+                      ),
+                    ],
                   ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.of(dialogContext).pop(),
-                      child: const Text('关闭'),
-                    ),
-                  ],
                 ),
-              ));
+              );
             },
           ),
           DshSheetAction(
@@ -2742,8 +2813,9 @@ class ChatPageState extends State<ChatPage> {
   /// 取消 → 什么都不做；平台没有 → 直说；类型不支持 → 说清是哪种；
   /// **权限被拒 → 说去哪里开**；失败 → 显示原生的原话。
   Future<void> _pickPhoto(PhotoSource source) async {
+    final draft = _draft;
     final result = await pickPhoto(source: source);
-    if (!mounted) return;
+    if (!mounted || draft != _draft) return;
     switch (result) {
       case PhotoPicked(
         :final mediaType,
@@ -3004,9 +3076,15 @@ class _ChatTab extends StatelessWidget {
   const _ChatTab({
     required this.app,
     required this.items,
+    this.sourceGroups,
+    this.sourceRevision,
+    this.localExpandRev = 0,
+    this.collapseRunning = false,
     this.collapsibleTurns = const <int>{},
     this.isTurnExpanded,
     this.onToggleTurn,
+    this.hasExpandedRunningTurn = false,
+    this.onCollapseRunningTurns,
     this.headAt = const <String>{},
     this.liveShowHead = true,
     required this.paired,
@@ -3022,6 +3100,10 @@ class _ChatTab extends StatelessWidget {
 
   final AppModel app;
   final List<ChatItem> items;
+  final List<TurnGroup>? sourceGroups;
+  final Object? sourceRevision;
+  final int localExpandRev;
+  final bool collapseRunning;
   final bool paired;
   final VoidCallback onOpenDrawer;
 
@@ -3033,6 +3115,12 @@ class _ChatTab extends StatelessWidget {
 
   /// 点收口行：`(轮号, 是否展开)`。
   final void Function(int turn, bool expanded)? onToggleTurn;
+
+  /// 用户是否手动展开了正在运行中的轮次过程。
+  final bool hasExpandedRunningTurn;
+
+  /// 解除冻结并收起运行中已手动展开的过程。
+  final VoidCallback? onCollapseRunningTurns;
 
   /// 该在哪些条目上方画「助手」头（每组第一条助手侧条目）。
   final Set<String> headAt;
@@ -3128,12 +3216,7 @@ class _ChatTab extends StatelessWidget {
         // **没连上时头条说连接**（配对照常显示"还没连电脑"）：全部端点拨不通时
         // 带上"N 个端点都拨不通（电脑可能不在线，或换了网络地址）"。
         connectionState: app.connection,
-        connectionNote: connectionSummary(
-          state: app.connection,
-          active: app.activeEndpoint,
-          endpoints: app.endpoints,
-          attemptOf: app.attemptOf,
-        ).note,
+        connectionNote: app.currentConnectionSummary.note,
       );
     }
     // **`reverse: true`**：进入会话时**落在最新一条**（列表底部），与 Web 一致 ——
@@ -3149,11 +3232,18 @@ class _ChatTab extends StatelessWidget {
     // 而持久的 `assistant/message` 要等这一步结束才落。不显示它，用户发一句话后
     // 要盯着"什么都没有"等到整步跑完（2026-10-19 摸到的"没有输出"实时版）。
     return _ConversationFlow(
+      key: ValueKey(app.currentSid),
       items: items,
+      sourceGroups: sourceGroups,
+      sourceRevision: sourceRevision,
+      localExpandRev: localExpandRev,
+      collapseRunning: collapseRunning,
       autoOpenDetail: autoOpenToolDetail,
       collapsibleTurns: collapsibleTurns,
       isTurnExpanded: isTurnExpanded,
       onToggleTurn: onToggleTurn,
+      hasExpandedRunningTurn: hasExpandedRunningTurn,
+      onCollapseRunningTurns: onCollapseRunningTurns,
       headAt: headAt,
       liveShowHead: liveShowHead,
       // **订阅源而不是快照值**：流式期间页面不重建（P3），只有尾条目自己跟。
@@ -3206,11 +3296,18 @@ int chatItemIndexFor(
 
 class _ConversationFlow extends StatefulWidget {
   const _ConversationFlow({
+    super.key,
     required this.items,
+    this.sourceGroups,
+    this.sourceRevision,
+    this.localExpandRev = 0,
+    this.collapseRunning = false,
     required this.autoOpenDetail,
     this.collapsibleTurns = const <int>{},
     this.isTurnExpanded,
     this.onToggleTurn,
+    this.hasExpandedRunningTurn = false,
+    this.onCollapseRunningTurns,
     this.headAt = const <String>{},
     this.liveShowHead = true,
     required this.liveTail,
@@ -3220,12 +3317,18 @@ class _ConversationFlow extends StatefulWidget {
   });
 
   final List<ChatItem> items;
+  final List<TurnGroup>? sourceGroups;
+  final Object? sourceRevision;
+  final int localExpandRev;
+  final bool collapseRunning;
   final bool autoOpenDetail;
 
   /// 可折叠的轮号与"这一轮展开吗"（见 `_ChatTab` 的同名字段）。
   final Set<int> collapsibleTurns;
   final bool Function(int turn)? isTurnExpanded;
   final void Function(int turn, bool expanded)? onToggleTurn;
+  final bool hasExpandedRunningTurn;
+  final VoidCallback? onCollapseRunningTurns;
 
   /// 该在哪些条目上方画「助手」头。
   final Set<String> headAt;
@@ -3271,13 +3374,8 @@ class _ConversationFlow extends StatefulWidget {
 class _ConversationFlowState extends State<_ConversationFlow> {
   final ScrollController _scroll = ScrollController();
 
-  /// 列表自身的 key（`_firstVisibleIndex` 要拿视口顶在哪）。
+  /// 列表自身的 key（`_step` 要拿视口顶在哪）。
   final GlobalKey _listKey = GlobalKey();
-
-  /// 每条目的 key（`ensureVisible` 要 element，见类文档）。
-  ///
-  /// **条目数变化就重建**：留着旧的会漏掉新增条目（跳不过去），
-  /// 而 key 数量与 `items` 不一致时 `ensureVisible` 拿到 null context。
 
   /// 跳转钮的控制器（滚动监听要把"滚过了"告诉它）。
   ///
@@ -3354,6 +3452,93 @@ class _ConversationFlowState extends State<_ConversationFlow> {
     unawaited(app.loadOlderHistory(sid).whenComplete(() => _paging = false));
   }
 
+  bool _liveExpanded = false;
+  final Map<String, Set<Object>> _expandedCardsByItem = <String, Set<Object>>{};
+  bool _hasBufferedUpdates = false;
+  _FrozenFlowSnapshot? _frozenSnapshot;
+
+  bool get _frozen =>
+      _expandedCardsByItem.isNotEmpty || widget.hasExpandedRunningTurn;
+
+  _FrozenFlowSnapshot _captureSnapshot() => _FrozenFlowSnapshot(
+    items: widget.items,
+    groups: widget.sourceGroups,
+    hasLive: widget.hasLive,
+    running: widget.running,
+    headAt: widget.headAt,
+    collapsibleTurns: widget.collapsibleTurns,
+    liveShowHead: widget.liveShowHead,
+    turnStartedAt: widget.turnStartedAt,
+  );
+
+  ({List<ChatItem> items, Set<String> headAt}) _resolveFrozenView(
+    _FrozenFlowSnapshot snap,
+  ) {
+    final groups = snap.groups;
+    if (groups == null) {
+      return (items: snap.items, headAt: snap.headAt);
+    }
+    final visible = applyTurnCollapse(
+      groups,
+      isExpanded: (turn) => widget.isTurnExpanded?.call(turn) ?? true,
+      collapseRunning: widget.collapseRunning,
+    );
+    return (items: visible, headAt: assistantHeadItemIds(visible));
+  }
+
+  void _pruneExpandedCards(List<ChatItem> visibleItems) {
+    if (_expandedCardsByItem.isEmpty) return;
+    final ids = <String>{for (final item in visibleItems) item.itemId};
+    _expandedCardsByItem.removeWhere((id, _) => !ids.contains(id));
+  }
+
+  void _onCardExpand(String itemId, Object? token, bool expanded) {
+    setState(() {
+      if (expanded) {
+        _frozenSnapshot ??= _captureSnapshot();
+        _expandedCardsByItem
+            .putIfAbsent(itemId, () => <Object>{})
+            .add(token ?? itemId);
+      } else {
+        if (token == null) {
+          _expandedCardsByItem.remove(itemId);
+        } else {
+          final bucket = _expandedCardsByItem[itemId];
+          bucket?.remove(token);
+          if (bucket != null && bucket.isEmpty) {
+            _expandedCardsByItem.remove(itemId);
+          }
+        }
+        if (!_frozen) {
+          _frozenSnapshot = null;
+          _hasBufferedUpdates = false;
+          _pruneStaleKeys(widget.items);
+        }
+      }
+    });
+  }
+
+  void _unfreezeToLatest({bool jumpToBottom = false}) {
+    setState(() {
+      _expandedCardsByItem.clear();
+      _frozenSnapshot = null;
+      _hasBufferedUpdates = false;
+      if (!_frozen) _pruneStaleKeys(widget.items);
+    });
+    if (widget.hasExpandedRunningTurn) {
+      widget.onCollapseRunningTurns?.call();
+    }
+    if (jumpToBottom && _scroll.hasClients) {
+      unawaited(
+        _scroll.animateTo(
+          0.0,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOut,
+        ),
+      );
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -3362,7 +3547,66 @@ class _ConversationFlowState extends State<_ConversationFlow> {
   @override
   void didUpdateWidget(_ConversationFlow old) {
     super.didUpdateWidget(old);
-    if (!identical(widget.items, old.items)) _pruneStaleKeys();
+    final hadSnapshot = _frozenSnapshot != null;
+    List<ChatItem>? resolvedFrozenItems;
+    var frozenViewChanged = false;
+    if (widget.app != old.app ||
+        widget.app?.currentSid != old.app?.currentSid) {
+      _liveExpanded = false;
+      _expandedCardsByItem.clear();
+      _frozenSnapshot = null;
+      _hasBufferedUpdates = false;
+      _keysById.clear();
+    } else {
+      if (!widget.hasLive && old.hasLive) {
+        _liveExpanded = false;
+      }
+      final remoteChanged =
+          (widget.sourceRevision != null || old.sourceRevision != null)
+          ? !identical(widget.sourceRevision, old.sourceRevision)
+          : !identical(widget.items, old.items);
+      if (widget.hasExpandedRunningTurn && !old.hasExpandedRunningTurn) {
+        // 用户刚点开运行中过程：先把展开后的当前版本拍进快照，随后再来的才冻结缓冲。
+        _frozenSnapshot = _captureSnapshot();
+        _hasBufferedUpdates = false;
+        frozenViewChanged = true;
+      } else if (!widget.hasExpandedRunningTurn && old.hasExpandedRunningTurn) {
+        if (!_frozen) {
+          _frozenSnapshot = null;
+          _hasBufferedUpdates = false;
+        } else if (remoteChanged ||
+            widget.hasLive != old.hasLive ||
+            widget.running != old.running) {
+          _hasBufferedUpdates = true;
+        }
+      } else if (_frozen &&
+          (remoteChanged ||
+              widget.hasLive != old.hasLive ||
+              widget.running != old.running)) {
+        _hasBufferedUpdates = true;
+      }
+      if (_frozenSnapshot != null &&
+          (widget.localExpandRev != old.localExpandRev || frozenViewChanged)) {
+        resolvedFrozenItems = _resolveFrozenView(_frozenSnapshot!).items;
+        _pruneExpandedCards(resolvedFrozenItems);
+      } else if (!_frozen) {
+        _pruneExpandedCards(widget.items);
+      }
+      if (!_frozen) {
+        _frozenSnapshot = null;
+        _hasBufferedUpdates = false;
+      }
+    }
+    if (_frozenSnapshot != null) {
+      if (frozenViewChanged || widget.localExpandRev != old.localExpandRev) {
+        resolvedFrozenItems ??= _resolveFrozenView(_frozenSnapshot!).items;
+        _pruneStaleKeys(resolvedFrozenItems);
+      }
+    } else if (hadSnapshot ||
+        !identical(widget.items, old.items) ||
+        widget.localExpandRev != old.localExpandRev) {
+      _pruneStaleKeys(widget.items);
+    }
   }
 
   /// **按 `itemId` 复用 `GlobalKey`，不重建。**
@@ -3385,12 +3629,13 @@ class _ConversationFlowState extends State<_ConversationFlow> {
   GlobalKey _keyOf(String itemId) =>
       _keysById.putIfAbsent(itemId, GlobalKey.new);
 
-  /// 条目被移出窗口时把 key 也丢掉（**只在真的变少时才扫一遍**）。
+  /// 条目被移出当前可见视图时把 key 也丢掉（**只在真的变少时才扫一遍**）。
   ///
+  /// 传入当前实际渲染的列表（冻结时传快照视图，非冻结时传 `widget.items`），
   /// 不无条件扫描：流式输出时条目只会增/改，那时这里是 O(1) 的空操作。
-  void _pruneStaleKeys() {
-    if (_keysById.length <= widget.items.length) return;
-    final live = {for (final item in widget.items) item.itemId};
+  void _pruneStaleKeys(List<ChatItem> visibleItems) {
+    if (_keysById.length <= visibleItems.length) return;
+    final live = {for (final item in visibleItems) item.itemId};
     _keysById.removeWhere((id, _) => !live.contains(id));
   }
 
@@ -3400,61 +3645,33 @@ class _ConversationFlowState extends State<_ConversationFlow> {
     super.dispose();
   }
 
-  /// 当前第一条可见条目的 index。
-  ///
-  /// `ScrollPosition` 不提供"第几条可见"（builder 模式没有这回事），
-  /// 所以从 keys 反推：**视口上缘之下的第一条**。拿不到就退 0，不猜。
-  ///
-  /// 视口上缘取自觉列表自身的 `RenderBox`（`_listKey` 挂在 `ListView` 上）：
-  /// 它的全局 dy 就是视口顶。条目的上缘由各自的 `RenderBox.localToGlobal`
-  /// 折成同一个全局坐标系后比较。**不用 `RenderAbstractViewport`** ——
-  /// 它在 `rendering` 库而 material 不重导出，引它要多一个 import，
-  /// 而这里要的只是"视口顶在哪"。
-  int get _firstVisibleIndex {
-    if (!_scroll.hasClients) return 0;
-    final listBox = _listKey.currentContext?.findRenderObject() as RenderBox?;
-    if (listBox == null || !listBox.hasSize) return 0;
-    final viewportTop = listBox.localToGlobal(Offset.zero).dy;
-    for (var i = 0; i < widget.items.length; i += 1) {
-      final box =
-          _keysById[widget.items[i].itemId]?.currentContext?.findRenderObject()
-              as RenderBox?;
-      if (box == null || !box.hasSize) continue;
-      final top = box.localToGlobal(Offset.zero).dy;
-      if (top >= viewportTop - 1) return i;
+  /// 以视口上沿为基准，找指定方向最近的行首。只看已布局的有高度的行，
+  /// 跳过记账事件和恰好对齐的当前行，避免连续点击停在原处。
+  void _step(int delta) {
+    final list = _listKey.currentContext?.findRenderObject() as RenderBox?;
+    if (list == null || !list.hasSize) return;
+    final top = list.localToGlobal(Offset.zero).dy;
+    BuildContext? target;
+    var nearest = double.infinity;
+    for (final key in _keysById.values) {
+      final row = key.currentContext;
+      final box = row?.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize || box.size.height == 0) continue;
+      final distance = (box.localToGlobal(Offset.zero).dy - top) * delta;
+      if (distance > 1 && distance < nearest) {
+        nearest = distance;
+        target = row;
+      }
     }
-    return 0;
-  }
-
-  /// 让某一条滚进视口（不猜高度，走官方 `ensureVisible`）。
-  ///
-  /// 它返回 `Future`（动画完成），而这里**不 await**：跳转是"发出去就不管"
-  /// 的动作，调用方（按钮回调）不等它。`unawaited` 是显式说出这件事 ——
-  /// `discarded_futures` lint 要求二选一，不能默默丢。
-  void _ensureVisible(int index) {
-    if (index < 0 || index >= widget.items.length) return;
-    final context = _keysById[widget.items[index].itemId]?.currentContext;
-    if (context == null) return;
+    if (target == null) return;
+    // reverse 列表的物理上沿是 trailing edge。SDK rendering/viewport.dart:141-145。
     unawaited(
       Scrollable.ensureVisible(
-        context,
-        alignment: 0.1,
+        target,
+        alignment: 1,
         duration: const Duration(milliseconds: 240),
         curve: Curves.easeOut,
       ),
-    );
-  }
-
-  /// 挪一条。[delta] 是 -1（上一条）/ +1（下一条）。
-  ///
-  /// 列表是**倒序**的，所以"上一条"= index **+1**（更早），
-  /// "下一条" = index **-1**（更新）。index 0 可能是**流式尾条目**
-  /// （没有 key，`ensureVisible` 拿不到 element）—— 那时这一步是空操作，
-  /// 不猜一个位置。
-  void _step(int delta) {
-    if (widget.items.isEmpty) return;
-    _ensureVisible(
-      (_firstVisibleIndex + delta).clamp(0, widget.items.length - 1),
     );
   }
 
@@ -3473,10 +3690,24 @@ class _ConversationFlowState extends State<_ConversationFlow> {
 
   @override
   Widget build(BuildContext context) {
+    final snap = _frozen ? (_frozenSnapshot ??= _captureSnapshot()) : null;
+    final frozenView = snap == null ? null : _resolveFrozenView(snap);
+    final activeItems = frozenView?.items ?? widget.items;
+    final activeHasLive = snap?.hasLive ?? widget.hasLive;
+    final activeRunning = snap?.running ?? widget.running;
+    final activeItemCount =
+        activeItems.length + (activeHasLive ? 1 : 0) + (activeRunning ? 1 : 0);
+    final activeHeadAt = frozenView?.headAt ?? widget.headAt;
+    final activeCollapsibleTurns =
+        snap?.collapsibleTurns ?? widget.collapsibleTurns;
+    final activeLiveShowHead = snap?.liveShowHead ?? widget.liveShowHead;
+    final activeTurnStartedAt = snap?.turnStartedAt ?? widget.turnStartedAt;
+
     return Stack(
       children: [
         NotificationListener<ScrollNotification>(
           onNotification: (notification) {
+            if (notification.depth != 0) return false;
             // **滚动就显示跳转钮**（rikkahub 的 `isRecentScroll` 同源）。
             // 返回 false = 不吞掉这个通知，别的监听者还要用。
             _jumper?.notifyScrolled();
@@ -3495,93 +3726,136 @@ class _ConversationFlowState extends State<_ConversationFlow> {
             reverse: true,
             padding: const EdgeInsets.symmetric(horizontal: 16),
             // **+1 是流式尾条目，再 +1 是运行条**（两条都是虚拟的，没有 itemId）。
-            //
-            // 格数读的是**存在性**（`liveTail.value == null`）——它在流开始 / 结束时
-            // 才变，而那时 AppModel 会整页通知（`_setLiveTail` 的返回值）。流式期间
-            // 文本一直变、格数不变，所以这一层**不重建**：尾条目的内容由下面那个
-            // `ValueListenableBuilder` 单独跟踪。
-            itemCount:
-                widget.items.length +
-                (widget.hasLive ? 1 : 0) +
-                (widget.running ? 1 : 0),
+            itemCount: activeItemCount,
             itemBuilder: (context, index) {
-              // `reverse: true` 下 index 0 在**最下面**，往上递增。
-              // `items` 是 **seq 升序**（`session_store.dart:146`），所以 index 要
-              // **倒着取**：最下面那条 = 最新的持久条目（`items.last`）。
-              //
-              // 2026-10-20 真机复现：原来这里是 `items[index - 1]`（正着取），
-              // 于是**最早的在上、最新的在下** —— 一整段对话是倒的，
-              // 而且"进入会话落在最新一条"也落到了最早一条。
-              final hasLive = widget.hasLive;
-              final hasRunning = widget.running;
               // 运行条在最下面（它是流末尾），流式文本在它上面一格。
-              if (hasRunning && index == 0) {
+              if (activeRunning && index == 0) {
                 return KeyedSubtree(
                   key: const ValueKey('running'),
-                  child: RunningBar(startTime: widget.turnStartedAt),
+                  child: RunningBar(startTime: activeTurnStartedAt),
                 );
               }
-              if (hasLive && index == (hasRunning ? 1 : 0)) {
+              if (activeHasLive && index == (activeRunning ? 1 : 0)) {
                 // **只有这一格跟流式文本**：`ValueListenableBuilder` 的子树是列表里的
                 // 一格，重建范围到它为止 —— 页面、列表、抽屉都不动（P3 的判据）。
                 return KeyedSubtree(
                   key: const ValueKey('live'),
                   child: ValueListenableBuilder<String?>(
                     valueListenable: widget.liveTail,
-                    builder: (context, text, _) =>
-                        _LiveTurn(text ?? '', showHead: widget.liveShowHead),
+                    builder: (context, text, _) => _LiveTurn(
+                      text ?? '',
+                      showHead: activeLiveShowHead,
+                      expanded: _liveExpanded,
+                      onToggle: () =>
+                          setState(() => _liveExpanded = !_liveExpanded),
+                    ),
                   ),
                 );
               }
               final itemIndex = chatItemIndexFor(
                 index,
-                itemCount: widget.items.length,
-                hasLive: hasLive,
-                hasRunning: hasRunning,
+                itemCount: activeItems.length,
+                hasLive: activeHasLive,
+                hasRunning: activeRunning,
               );
               // **按 `itemId` 取 key**（跨帧同一个）—— 换 key 会让这一行重新
               // 挂载，工具卡的展开状态就丢了。见 `_keysById` 的说明。
-              final item = widget.items[itemIndex];
-              return KeyedSubtree(
-                key: _keyOf(item.itemId),
-                child: _TurnView(
-                  item: item,
-                  app: widget.app,
-                  autoOpenDetail: widget.autoOpenDetail,
-                  // **提及表与打开动作都从模型来**：这一层不解析路径、也不决定打开哪里
-                  // （`AppModel.openFile` 是四个入口唯一的那一个动作）。
-                  fileMentions: widget.app?.fileMentionsOf(item),
-                  onOpenFile: widget.app == null
-                      ? null
-                      : (path) => unawaited(
-                          widget.app!.openFile(FileOpenRequest(path: path)),
-                        ),
-                  turnDurationLabel: _durationLabelOf(item),
-                  // 轮组：这一轮的收口行是不是折叠开关、现在展不展开。
-                  collapsibleTurn:
-                      item.turn != null &&
-                      widget.collapsibleTurns.contains(item.turn),
-                  turnExpanded:
-                      item.turn != null &&
-                      (widget.isTurnExpanded?.call(item.turn!) ?? true),
-                  onToggleTurn: widget.onToggleTurn,
-                  // 分支：走 `AppModel.forkSession`（宿主 fork；标题后缀在连接器）。
-                  onFork: widget.app == null ? null : _fork,
-                  // 组头：这一条是该轮第一条助手侧条目时，头像画在它上方。
-                  showHead: widget.headAt.contains(item.itemId),
+              final item = activeItems[itemIndex];
+              final expandedInItem = _expandedCardsByItem.containsKey(
+                item.itemId,
+              );
+              return _ExpandableRowHost(
+                key: ValueKey<String>('row:${item.itemId}'),
+                keepAlive: expandedInItem,
+                onExpand: (token, expanded) =>
+                    _onCardExpand(item.itemId, token, expanded),
+                child: KeyedSubtree(
+                  key: _keyOf(item.itemId),
+                  child: _TurnView(
+                    item: item,
+                    app: widget.app,
+                    autoOpenDetail: widget.autoOpenDetail,
+                    // **提及表与打开动作都从模型来**：这一层不解析路径、也不决定打开哪里
+                    // （`AppModel.openFile` 是四个入口唯一的那一个动作）。
+                    fileMentions: widget.app?.fileMentionsOf(item),
+                    onOpenFile: widget.app == null
+                        ? null
+                        : (path) => unawaited(
+                            widget.app!.openFile(FileOpenRequest(path: path)),
+                          ),
+                    turnDurationLabel: _durationLabelOf(item),
+                    // 轮组：这一轮的收口行是不是折叠开关、现在展不展开。
+                    collapsibleTurn:
+                        item.turn != null &&
+                        activeCollapsibleTurns.contains(item.turn),
+                    turnExpanded:
+                        item.turn == null ||
+                        !activeCollapsibleTurns.contains(item.turn) ||
+                        (widget.isTurnExpanded?.call(item.turn!) ?? true),
+                    onToggleTurn: widget.onToggleTurn,
+                    // 分支：走 `AppModel.forkSession`（宿主 fork；标题后缀在连接器）。
+                    onFork: widget.app == null ? null : _fork,
+                    // 组头：这一条是该轮第一条助手侧条目时，头像画在它上方。
+                    showHead: activeHeadAt.contains(item.itemId),
+                  ),
                 ),
               );
             },
           ),
         ),
+        if (_frozen && _hasBufferedUpdates)
+          Positioned(
+            bottom: 14,
+            left: 0,
+            right: 0,
+            child: Center(
+              child: GestureDetector(
+                onTap: () => _unfreezeToLatest(jumpToBottom: true),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: context.dshColors.layer2,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: context.dshColors.borderL2),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.14),
+                        blurRadius: 8,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      DshIcon(
+                        'chevronDown',
+                        size: 13,
+                        color: context.dshColors.roleContext,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '有新内容 · 点击同步并回到底部',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: context.dshColors.labelPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
         // 跳转钮：浮在右侧，滚动停下 1.5 秒后自己淡出。
         // `itemCount` 含流式尾条目 —— 它与持久条目一样"可跳"。
         Positioned.fill(
           child: ChatJumper(
-            itemCount:
-                widget.items.length +
-                (widget.hasLive ? 1 : 0) +
-                (widget.running ? 1 : 0),
+            itemCount: activeItemCount,
             onStep: _step,
             onEdge: _edge,
             onCreated: (controller) => _jumper = controller,
@@ -3634,19 +3908,32 @@ class _RunningBarState extends State<RunningBar>
     duration: const Duration(milliseconds: 1500),
   )..repeat();
 
-  Timer? _tick;
+  VisibleSecondTimer? _tick;
 
   @override
   void initState() {
     super.initState();
-    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
+    _syncTimer();
+  }
+
+  @override
+  void didUpdateWidget(RunningBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncTimer();
+  }
+
+  void _syncTimer() {
+    if (widget.startTime == null) {
+      _tick?.dispose();
+      _tick = null;
+    } else {
+      _tick ??= VisibleSecondTimer(() => setState(() {}));
+    }
   }
 
   @override
   void dispose() {
-    _tick?.cancel();
+    _tick?.dispose();
     _spin.dispose();
     super.dispose();
   }
@@ -3890,7 +4177,12 @@ class _SessionListInlineState extends State<_SessionListInline> {
 /// 用户发一句话后要盯着"什么都没有"等到整步跑完。这正是"没有输出"的**实时版**：
 /// 最终会显示，但生成过程中不显示。
 class _LiveTurn extends StatelessWidget {
-  const _LiveTurn(this.text, {this.showHead = true});
+  const _LiveTurn(
+    this.text, {
+    this.showHead = true,
+    this.expanded = false,
+    this.onToggle,
+  });
 
   /// 正在生成的文本（`AppModel.liveText`）。
   final String text;
@@ -3899,28 +4191,96 @@ class _LiveTurn extends StatelessWidget {
   /// 画过了（否则同一条回答上会出现两个头像）。
   final bool showHead;
 
+  /// 是否展开实时输出（默认折叠，需用户点开才看实时过程）。
+  final bool expanded;
+
+  /// 点击切换展开/收起实时过程。
+  final VoidCallback? onToggle;
+
   @override
   Widget build(BuildContext context) {
     final c = context.dshColors;
-    // **与持久条目同一个骨架**（2026-10-20 第 7 条）：`AssistantTurn` 的
-    // 上下留白（18）、`AssistantHead`、`DshMarkdown` 三样都照抄它 ——
-    // 原来这里自己写了一套（留白 10、手抄的头像行、写死颜色），
-    // 于是流结束、条目从"虚拟尾"换成持久消息时，整行的高度与构造都变，
-    // 正文会**跳一下**。DSH 的流式尾与落定条目是**同一个节点类型**
-    // （`ui-chat/src/client/chat/AssistantNodeView.tsx`），所以那边没有这一跳。
+    if (!expanded) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (showHead) const AssistantHead(),
+            InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: onToggle,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
+                ),
+                decoration: BoxDecoration(
+                  color: c.layer2,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: c.borderL2),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    DshIcon('sparkle', size: 14, color: c.roleContext),
+                    const SizedBox(width: 8),
+                    Text(
+                      '正在生成回复',
+                      style: TextStyle(
+                        fontSize: context.dshType.caption,
+                        fontWeight: FontWeight.w500,
+                        color: c.labelPrimary,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '点击查看实时过程',
+                      style: TextStyle(
+                        fontSize: context.dshType.caption,
+                        color: c.labelTertiary,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    DshIcon('chevronDown', size: 13, color: c.labelTertiary),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (showHead) const AssistantHead(),
-          // **正在生成的正文**（Markdown，与持久消息同一套渲染）。
-          // 空文本时给一行占位 —— 那表示"这一步开始了但还没有文本"
-          // （可能在等工具结果），说"正在生成"比一片白诚实。
+          if (onToggle != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: GestureDetector(
+                onTap: onToggle,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '收起实时过程',
+                      style: TextStyle(
+                        fontSize: context.dshType.caption,
+                        color: c.labelTertiary,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    DshIcon('chevronUp', size: 12, color: c.labelTertiary),
+                  ],
+                ),
+              ),
+            ),
           if (text.isEmpty)
             Text(
               '正在生成…',
-              // 占位与正文同一档（它出现的下一帧就会被正文替换，字号跳一下更刺眼）。
               style: TextStyle(
                 fontSize: context.dshType.body,
                 color: c.labelTertiary,
@@ -4012,12 +4372,16 @@ class _TurnView extends StatelessWidget {
         :final systemHint,
         :final trigger,
         :final systemIcon,
+        :final pending,
+        :final queued,
       ) =>
         switch (role) {
           MessageRole.user => UserTurn(
             text,
             attachmentCount: attachmentCount,
             steering: steering,
+            pending: pending,
+            queued: queued,
           ),
           // **只有带正文的助手消息才画助手头**。没有正文的那一步在投影层
           // 已经变成 `ReasoningItem`（过程行）或被 skip 掉，正常走不到这里；
@@ -4056,7 +4420,8 @@ class _TurnView extends StatelessWidget {
           // 问答回看（官方 0.2.2 对齐，P1-3，2026-11-05）：已回答的
           // `ask_user_question` 不再只是一个普通工具名——标题直接说"问答 · 已回答"，
           // 展开仍是原来的结果明细（问题与所选答案都在 `detail` 里）。
-          name: name == 'ask_user_question' && status == ToolCallStatus.completed
+          name:
+              name == 'ask_user_question' && status == ToolCallStatus.completed
               ? '问答 · 已回答'
               : name,
           status: status,
@@ -4098,22 +4463,21 @@ class _TurnView extends StatelessWidget {
       // 一轮的过程摘要（`turn/end` 时的收口行）—— 同时是 DSH 的
       // `turn-tail` 操作行（复制 + 用量 pill）。
       final TurnProcessItem process => TurnProcessRow(
-        title: process.title,
-        // 用时**只读投影**（`statsWith` 只拼串，不做减法）。
-        stats: process.statsWith(turnDurationLabel),
-        failed: process.failed,
-        usage: process.usage,
-        copyText: process.copyText,
-        // 折叠开关：只有"有过程、且已收口"的轮才给。运行中的一轮没有它
-        //（组头不出现），与 DSH 的 `status !== 'closed'` 同一条。
+        title: process.running ? '第 ${process.turn} 轮 · 运行中' : process.title,
+        stats: process.running
+            ? '${process.messageCount} 步过程 · 点击${turnExpanded ? '收起' : '展开实时过程'}'
+            : process.statsWith(turnDurationLabel),
+        failed: !process.running && process.failed,
+        usage: process.running ? null : process.usage,
+        copyText: process.running ? '' : process.copyText,
         expanded: turnExpanded,
         onToggle:
             collapsibleTurn && onToggleTurn != null && process.turn != null
             ? () => onToggleTurn!(process.turn!, !turnExpanded)
             : null,
-        // 收口 seq 就是这一条（`turn/end`）的 seq —— 桌面 `forkAt(turn.end.seq)`
-        // 用的是同一个坐标（`ui-chat/src/client/apply.ts:299-305`）。
-        onFork: onFork == null ? null : () => onFork!(item.seq),
+        onFork: process.running || onFork == null
+            ? null
+            : () => onFork!(item.seq),
       ),
       // 一轮的改动记录（`workspace/changes`）：桌面在收口处那张「已编辑 N 个文件」卡。
       // **数字来自电脑**（`file.changes` → 宿主 `workspaceChanges`），手机只画。
@@ -5243,7 +5607,9 @@ class _TurnDerivation {
     required this.sid,
     required this.expandRev,
     required this.timing,
+    required this.collapseRunning,
     required this.groups,
+    required this.collapsible,
     required this.visible,
     required this.headAt,
     required this.liveShowHead,
@@ -5261,8 +5627,14 @@ class _TurnDerivation {
   /// 「工作步骤收起时机」（`_turnExpanded` 的判据之一）。
   final CollapseTiming timing;
 
+  /// 运行中的过程是否默认折叠。
+  final bool collapseRunning;
+
   /// 按轮切好的组。
   final List<TurnGroup> groups;
+
+  /// 每轮能否折叠只依赖分组，不随输入区和连接状态的刷新而重算。
+  final Set<int> collapsible;
 
   /// 折叠后要画的条目。
   final List<ChatItem> visible;
@@ -5272,4 +5644,68 @@ class _TurnDerivation {
 
   /// 流式尾条目要不要自己画助手头。
   final bool liveShowHead;
+}
+
+class _ExpandableRowHost extends StatefulWidget {
+  const _ExpandableRowHost({
+    super.key,
+    required this.keepAlive,
+    required this.onExpand,
+    required this.child,
+  });
+
+  final bool keepAlive;
+  final void Function(Object? token, bool expanded) onExpand;
+  final Widget child;
+
+  @override
+  State<_ExpandableRowHost> createState() => _ExpandableRowHostState();
+}
+
+class _ExpandableRowHostState extends State<_ExpandableRowHost>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => widget.keepAlive;
+
+  @override
+  void didUpdateWidget(_ExpandableRowHost old) {
+    super.didUpdateWidget(old);
+    if (widget.keepAlive != old.keepAlive) {
+      updateKeepAlive();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return NotificationListener<CardExpandNotification>(
+      onNotification: (notification) {
+        widget.onExpand(notification.token, notification.expanded);
+        return false;
+      },
+      child: widget.child,
+    );
+  }
+}
+
+class _FrozenFlowSnapshot {
+  const _FrozenFlowSnapshot({
+    required this.items,
+    this.groups,
+    required this.hasLive,
+    required this.running,
+    required this.headAt,
+    required this.collapsibleTurns,
+    required this.liveShowHead,
+    required this.turnStartedAt,
+  });
+
+  final List<ChatItem> items;
+  final List<TurnGroup>? groups;
+  final bool hasLive;
+  final bool running;
+  final Set<String> headAt;
+  final Set<int> collapsibleTurns;
+  final bool liveShowHead;
+  final int? turnStartedAt;
 }

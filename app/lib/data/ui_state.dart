@@ -271,6 +271,8 @@ class UiStateStore {
   /// 但格式先立住：将来加 `@` chip 不必换盘上格式。
   /// 纯字符串与对象两种形状都认（页签的旧形状是字符串）；坏数据当"没有"（不抛）。
   Future<String?> sessionDraftOf(String sid) async {
+    // 快速切回时，flush 可能已经取走待写值，但还没写完。
+    await _writes;
     final pending = _pendingDrafts[sid];
     if (pending != null) return pending.isEmpty ? null : pending;
     final raw = await _prefs.read(_sessionKey(UiKey.sessionDraftField, sid));
@@ -337,16 +339,12 @@ class UiStateStore {
     _draftTimer?.cancel();
     _draftTimer = null;
     if (_pendingDrafts.isEmpty) return _writes;
-    final batch = Map<String, String>.of(_pendingDrafts);
-    _pendingDrafts.clear();
-    for (final entry in batch.entries) {
-      final key = _sessionKey(UiKey.sessionDraftField, entry.key);
-      if (entry.value.isEmpty) {
-        await _enqueue(() => _prefs.delete(key, includePrefixed: false));
-      } else {
-        await _writeDraft(entry.key, entry.value);
-      }
-    }
+    // 首次 await 前把整批交给串行写队列。否则快速切回第二个会话时，
+    // 读者既看不到待写值，也等不到该会话的写入。
+    final batch = _pendingDrafts.entries.toList();
+    await Future.wait([
+      for (final entry in batch) setSessionDraft(entry.key, entry.value),
+    ]);
   }
 
   Future<void> _writeDraft(String sid, String text) => _write(

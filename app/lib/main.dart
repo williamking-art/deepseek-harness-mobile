@@ -23,14 +23,16 @@ import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show SystemNavigator, SystemUiOverlayStyle;
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'core/box.dart';
 import 'core/crypto.dart';
 import 'core/endpoint.dart';
 import 'core/endpoint_transport.dart';
+import 'core/error_log.dart';
 import 'core/errors.dart';
 import 'core/frame.dart';
 import 'core/handshake_driver.dart';
+import 'core/notify.dart';
 import 'core/outbox.dart';
 import 'core/pairing.dart';
 import 'core/pairing_client.dart';
@@ -47,6 +49,7 @@ import 'model/session_dot.dart';
 import 'model/theme_mode.dart';
 import 'model/workspace.dart';
 import 'platform/app_state_reporter.dart';
+import 'platform/error_reporter.dart';
 import 'platform/http_sender.dart';
 import 'platform/ime_inset.dart';
 import 'platform/lan_address.dart';
@@ -78,23 +81,45 @@ import 'ui/settings_page.dart';
 import 'ui/usage_page.dart';
 import 'wire/reading.dart';
 
+final ErrorLog appErrorLog = ErrorLog();
+final ErrorReporter appErrorReporter = ErrorReporter(log: appErrorLog);
+
+NotifyPort? _sharedNotify;
+NotifyPort _getSharedNotify() => _sharedNotify ??= createNotifyPort();
+
 void main() {
-  // **必须先建 binding**：下面 `ImeInset.attach()` 会 `setMethodCallHandler`，
-  // 而它要 `ServicesBinding`（binaryMessenger）。没有这一句，挂在 `runApp` 之前
-  // 的那次 attach 会抛 "Binding has not yet been initialized"，**整屏白** ——
-  // 2026-11-04 真机就是这么白屏的。
   WidgetsFlutterBinding.ensureInitialized();
-  // 线上事件形状读不出来时往哪儿说话（`wire/reading.dart` 的 `WireDiagnostics`）。
-  //
-  // **只在 debug 接**：release 里计数照加，但不去污染日志 —— App 也不打 logcat
-  // （`tools.md`），release 里真正能看的是排错面板将来的那个计数。
-  // 接在这里而不是 wire 层自己 `debugPrint`：那一层是纯 Dart，判据（回放用例 + 计数）
-  // 不该依赖"有没有控制台"。
-  if (kDebugMode) {
-    WireDiagnostics.sink = (event, detail) {
+  final prevFlutterError = FlutterError.onError;
+  FlutterError.onError = (FlutterErrorDetails details) {
+    try {
+      appErrorLog.record(
+        category: 'crash',
+        message: details.exceptionAsString(),
+        detail: details.stack?.toString(),
+      );
+    } catch (_) {}
+    if (prevFlutterError != null) {
+      prevFlutterError(details);
+    } else {
+      FlutterError.presentError(details);
+    }
+  };
+  PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    try {
+      appErrorLog.record(
+        category: 'crash',
+        message: '$error',
+        detail: '$stack',
+      );
+    } catch (_) {}
+    return false;
+  };
+  WireDiagnostics.sink = (event, detail) {
+    appErrorLog.record(category: 'wire', message: event, detail: detail);
+    if (kDebugMode) {
       debugPrint('[wire] $event: $detail');
-    };
-  }
+    }
+  };
   // 输入法高度由原生量（`platform/ime_inset.dart`）：某些 Android 15 设备上引擎把
   // `MediaQuery.viewInsets.bottom` 恒报 0，Dart 侧根本量不到。**只挂一次**。
   ImeInset.attach();
@@ -123,7 +148,7 @@ class _DshMobileAppState extends State<DshMobileApp>
   /// 点 `☰`、点空态里的"打开会话抽屉"都毫无反应，**且不报任何错**（真机实测）。
   ///
   /// Note: `.agents/notes/implemented/2026-10-07-three-wire-shape-mismatches.md`
-  final _chatKey = GlobalKey<ChatPageState>();
+  var _chatKey = GlobalKey<ChatPageState>();
 
   /// 配对结果（`null` = 还没配对）。
   ///
@@ -149,6 +174,7 @@ class _DshMobileAppState extends State<DshMobileApp>
   bool _isCurrentApp(AppModel a) {
     return identical(a, _app) || identical(a, _pendingApp);
   }
+
   bool _booting = true;
 
   /// **已配对的电脑**（凭据层的派生读：`PairingStore.hosts()`）。
@@ -234,21 +260,33 @@ class _DshMobileAppState extends State<DshMobileApp>
   ///
   /// 它跟着根 State 活，而客户端跟着 [_app] 活 —— 所以报的是"当前那个"
   /// （重新配对会换 `AppModel`，observer 只注册一次）。
+  Iterable<AppModel> get _liveApps => <AppModel>{?_app, ..._apps.values};
+
+  bool _otherHostsWantKeepAlive(AppModel self) => _liveApps.any(
+    (instance) => !identical(instance, self) && instance.wantsKeepAlive,
+  );
+
+  void _setActiveHostInstance(AppModel active) {
+    for (final instance in _liveApps) {
+      instance.setActiveHost(identical(instance, active));
+    }
+  }
+
   late final AppStateReporter _reporter = AppStateReporter(
-    () => _app?.client,
+    () => _credentials == null ? null : _app?.client,
     // 同一个态变化的第二处收口：通知要它（"看着那个会话就不提醒"）与
     // 保活要它（退到后台才起前台服务）。判据仍然只有 `isForeground` 一处。
     onState: (state) {
-      final app = _app;
-      app?.setAppForeground(isForeground(state));
-      // 退到后台就把在途草稿写下去：Android 可能随时杀进程，
-      // 而防抖窗口（300ms）内的最后几个字不该因此丢（设计 §2.4 的代价收窄）。
-      if (!isForeground(state)) unawaited(app?.flushDrafts());
+      final fg = isForeground(state);
+      for (final instance in _liveApps) {
+        instance.setAppForeground(fg);
+        if (!fg) unawaited(instance.flushDrafts());
+      }
     },
-    // 报给连接层的态：保活生效时后台也照报 `foreground`（判据在
-    // `AppModel.connectionForeground`，这里只转达）。
+    // 报给连接层的态：只要任意已连主机持有保活，后台也保持活跃状态。
     activeFor: (state) =>
-        _app?.connectionForeground(isForeground(state)) ?? isForeground(state),
+        isForeground(state) ||
+        _liveApps.any((instance) => instance.connectionForeground(false)),
   );
 
   /// 连接终态失败的恢复编排（议题 2 的 `ClientAction` 唯一执行处）。
@@ -271,6 +309,15 @@ class _DshMobileAppState extends State<DshMobileApp>
         if (current != null) {
           _apps.remove(current)?.dispose();
         }
+        if (_apps.isEmpty) {
+          final notify = _getSharedNotify();
+          unawaited(notify.cancelAll());
+          unawaited(notify.stopKeepAlive());
+        } else {
+          for (final instance in _liveApps) {
+            instance.syncSharedKeepAlive();
+          }
+        }
         // **只清这一台**：身份被某台电脑拒掉，不该顺手把别的电脑的配对也删了。
         await pairingStore.clear();
       },
@@ -278,43 +325,22 @@ class _DshMobileAppState extends State<DshMobileApp>
       report: _reportConnectionDefect,
     );
     WidgetsBinding.instance.addObserver(_reporter);
-    // **主题恢复必须在 `_boot` 之后**：它要从 `AppModel` 读偏好，
-    // 而 `_app` 是 `_boot()` 建的。两条 `unawaited` 并行跑的话，
-    // 主题恢复会读到 null（`_readPreference` 在 `_app == null` 时返回 null）
-    // —— 于是用户选过的主题每次重启都被打回"跟随系统"（2026-10-19 真机复现）。
-    unawaited(_boot().then((_) => _restoreAppearance()));
+    appErrorReporter.dshVersionOf = () => _app?.dshVersion;
+    appErrorReporter.connectionStateOf = () => _app?.connection.name;
+    appErrorReporter.connectionDiagnosisOf = () => _app?.connectionDiagnosis;
+    unawaited(appErrorReporter.init());
+    unawaited(_boot());
   }
 
-  /// 读回**外观**偏好（主题三档 / 透明度 / 壁纸）并落到界面层。
-  ///
-  /// **失败不影响启动**：这三件都是装饰，拿不到就按默认走。这一点与
-  /// "连接/配对必须如实报错"不同 —— 后者拿不到用户就用不了 App。
-  ///
-  /// 2026-10-31 从 `_restoreTheme` 扩成外观三件：壁纸与透明度必须与主题
-  /// 在同一处恢复，否则首帧会是"主题对了、背景还没"的半成品。
-  Future<void> _restoreAppearance() async {
-    String? stored;
+  /// 壁纸与拨号互不依赖。用户在读取期间换过背景时，以新的选择为准。
+  Future<void> _restoreWallpaper() async {
     try {
-      stored = await _readPreference(kThemeModeKey);
-    } catch (_) {
-      // 偏好读不到（库还没开 / 盘坏了）：主题按默认走 —— 但**不 return**，
-      // 壁纸与透明度还要恢复（它们不依赖这次读）。
-      stored = null;
+      final bytes = await _wallpapers.load();
+      if (!mounted || bytes == null || _wallpaper != null) return;
+      setState(() => _wallpaper = MemoryImage(bytes));
+    } catch (error) {
+      if (kDebugMode) debugPrint('读取壁纸失败：$error');
     }
-    if (!mounted) return;
-    final restored = ThemeController.restore(
-      stored,
-      systemBrightness: PlatformDispatcher.instance.platformBrightness,
-    );
-    _theme.setMode(restored.mode);
-    _theme.setTransparency(
-      clampTransparency(_app?.uiState?.transparency ?? kTransparencyOpaque),
-    );
-    final wallpaper = await _wallpapers.load();
-    if (!mounted) return;
-    setState(
-      () => _wallpaper = wallpaper == null ? null : MemoryImage(wallpaper),
-    );
   }
 
   /// 换透明度并落盘。
@@ -419,15 +445,6 @@ class _DshMobileAppState extends State<DshMobileApp>
     setState(() => _wallpaper = null);
   }
 
-  /// 读一个字符串偏好（`meta` 表）。
-  ///
-  /// 缝由装配点给（[AppModel] 持着库），这一层不认识 sqflite。
-  Future<String?> _readPreference(String key) async {
-    final app = _app;
-    if (app == null) return null;
-    return app.readPreference(key);
-  }
-
   /// 换主题模式并落盘。
   ///
   /// 设置页的那一行调它。**落盘失败不撤回内存里的选择** ——
@@ -467,48 +484,58 @@ class _DshMobileAppState extends State<DshMobileApp>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     if (state != AppLifecycleState.resumed) return;
-    final app = _app;
-    if (app == null) return;
-    unawaited(app.refreshHostStateOnResume());
+    for (final instance in _liveApps) {
+      unawaited(instance.refreshHostStateOnResume());
+    }
+  }
+
+  // 装配期间可能已退到后台，或已经切换了电脑。启动前先对齐真实生命周期。
+  Future<void> _startPaired(AppModel app) {
+    _reporter.syncBackground();
+    return app.start();
   }
 
   Future<void> _boot() async {
-    final saved = await pairingStore.load();
-    final hosts = await pairingStore.hosts();
+    final (:credentials, :hosts) = await pairingStore.loadWithHosts();
     if (!mounted) return;
-    _pairedHosts = hosts;
-    if (saved == null) {
-      // **没配对也进主界面**。
-      //
-      // 早先的写法是"没配对就显示配对页"，而那让"这一版做出来是什么样"
-      // 无法回答 —— 用户打开 App 只看得到一张配对表单，看不到任何界面。
-      // 界面本来就该能看：它不依赖电脑，只依赖数据。
-      //
-      // 所以：没有凭据时**建一个不连的客户端**（`client` 存在但不 start），
-      // 界面照常渲染（会话列表会是空的，能进各屏）。
-      final app = await _assembleWithoutCredentials(_recovery.onTerminated);
-      if (!mounted) return;
-      // **首帧前**把设备本地 UI 状态读回来（字号/主题/密度/上次会话）：
-      // 放在 `_booting = false` 之前，首帧就是正确的，不会先画默认值再跳。
-      await app.loadUiState();
-      if (!mounted) return;
-      setState(() {
-        _app = app;
-        _booting = false;
-      });
+    final app = credentials == null
+        ? await _assembleWithoutCredentials(_recovery.onTerminated)
+        : await _assemble(
+            credentials,
+            _recovery.onTerminated,
+            _isCurrentApp,
+            _otherHostsWantKeepAlive,
+          );
+    try {
+      if (mounted) await app.loadUiState();
+    } catch (_) {
+      app.dispose();
+      rethrow;
+    }
+    if (!mounted) {
+      app.dispose();
       return;
     }
-    final app = await _assemble(saved, _recovery.onTerminated, _isCurrentApp);
-    if (!mounted) return;
-    await app.loadUiState();
-    if (!mounted) return;
+    // device.* 已由 loadUiState 读取。首屏直接用本地外观，慢网络不推迟主题恢复。
+    _theme.setMode(
+      DshThemeMode.fromWire(app.uiState?.themeMode),
+      systemBrightness: PlatformDispatcher.instance.platformBrightness,
+    );
+    _theme.setTransparency(
+      clampTransparency(app.uiState?.transparency ?? kTransparencyOpaque),
+    );
     setState(() {
-      _credentials = saved;
+      _pairedHosts = hosts;
+      _credentials = credentials;
       _app = app;
-      _apps[saved.pcSignPubHex] = app;
+      if (credentials != null) _apps[credentials.pcSignPubHex] = app;
       _booting = false;
     });
-    await app.start();
+    unawaited(_restoreWallpaper());
+    if (credentials == null) return;
+    _setActiveHostInstance(app);
+    await _startPaired(app);
+    if (!mounted || _app != app) return;
     // **启动时静默查一次更新**（结论落在设置页那一行；不弹窗、不打断）。
     // 与连接无关：没连上电脑也该知道自己是不是新版。
     unawaited(app.checkAppUpdate());
@@ -528,28 +555,18 @@ class _DshMobileAppState extends State<DshMobileApp>
   }
 
   void _closePairing() => setState(() {
-        final wasAdding = _addingHost;
-        _pairing = false;
-        // **添加流程取消**：当前那台从未被拆过（[_addHost] 不 reassemble），
-        // 所以这里只需清标记，不需要把谁"装回来"。
-        _addingHost = false;
-        if (wasAdding && mounted) {
-          // 让用户确认"取消 ≠ 把当前电脑弄丢"。
-          DshToast.show(context, '已取消添加，当前电脑保持连接');
-        }
-      });
-
-  Future<void> _onPaired(PairingResult result) async {
-    // **配对页的确认卡就是"公网明文"的同意书**：那一步把中转地址与电脑身份
-    // 摆给用户看，并（地址是公网 `ws://` 时）明写"元数据可见，点确认即接受"。
-    // 这里把这次同意落成用户级偏好 —— 否则配对成功之后，每一次换票都会被
-    // 地址边界拒（症状是"配上了、一直连不上"）。
-    final relayUri = Uri.tryParse(result.offer.relayUrl);
-    if (relayUri != null &&
-        relayUri.scheme == 'ws' &&
-        !isPrivateOrLoopback(relayUri.host)) {
-      await _app?.setAllowPlaintextPublic(true);
+    final wasAdding = _addingHost;
+    _pairing = false;
+    // **添加流程取消**：当前那台从未被拆过（[_addHost] 不 reassemble），
+    // 所以这里只需清标记，不需要把谁"装回来"。
+    _addingHost = false;
+    if (wasAdding && mounted) {
+      // 让用户确认"取消 ≠ 把当前电脑弄丢"。
+      DshToast.show(context, '已取消添加，当前电脑保持连接');
     }
+  });
+
+  Future<void> _savePairing(PairingResult result) async {
     // 端点表的种子：**局域网直连在前、中转在后**（`core/pairing.dart` 的
     // `pairingEndpoints` —— 那里有单测，这里只负责落盘）。
     //
@@ -577,32 +594,64 @@ class _DshMobileAppState extends State<DshMobileApp>
       devId: result.devId,
     );
     await pairingStore.save(credentials);
-    // 配对可能新增了一台（也可能是替换同一台的行）：列表重读一次。
-    final hosts = await pairingStore.hosts();
+    if (result.offer.hasPublicPlaintextRelay) {
+      await _app?.setAllowPlaintextPublic(true);
+    }
+  }
+
+  Future<void> _onPaired(PairingResult result) async {
+    final (:credentials, :hosts) = await pairingStore.loadWithHosts(
+      hostId: result.offer.pcSignPubHex,
+    );
+    if (credentials == null || credentials.pairingId != result.pairingId) {
+      throw StateError('没有找到本次配对的凭据');
+    }
     if (!mounted) return;
-    final app = await _assemble(credentials, _recovery.onTerminated, _isCurrentApp);
-    if (!mounted) return;
-    await app.loadUiState();
-    if (!mounted) return;
-    // **这里不清 `host.*`**。`host.<hostId>.*` 已经按电脑分桶：同一台电脑重配
-    // 之后那一段仍然属于它（会话/草稿不该因为换了一次身份就丢），换了另一台
-    // 电脑则读到的是另一个桶。"忘掉这一台"是用户动作（`clearHostUiState`），
-    // 不是"每次配对成功"的副作用 —— 否则切走再切回永远看不到上次的草稿。
-    // 取舍与准入门槛见
-    // `.agents/notes/implemented/2026-10-30-endpoint-and-ui-state-host-scoping.md`。
+    final app = await _assemble(
+      credentials,
+      _recovery.onTerminated,
+      _isCurrentApp,
+      _otherHostsWantKeepAlive,
+    );
+    try {
+      if (mounted) await app.loadUiState();
+    } catch (_) {
+      app.dispose();
+      rethrow;
+    }
+    if (!mounted) {
+      app.dispose();
+      return;
+    }
     final previousApp = _app;
+    final oldForSameHost = _apps[credentials.pcSignPubHex];
     final wasAdding = _addingHost;
     setState(() {
       _credentials = credentials;
       _app = app;
       _apps[credentials.pcSignPubHex] = app;
+      _chatKey = GlobalKey<ChatPageState>();
       _pairing = false;
       _addingHost = false;
       _pairedHosts = hosts;
     });
+    _setActiveHostInstance(app);
     // 下一次重新配对要报**新**的 pairingId（旧的那一行已经被替换掉了）。
     _refreshRePairHint();
-    await app.start();
+    try {
+      await _startPaired(app);
+    } catch (_) {
+      if (mounted && _app == app) {
+        _reportConnectionDefect(
+          const ProtocolException(ErrorCode.internal, '配对信息已保存，启动连接失败，请重试连接'),
+        );
+      }
+    }
+    if (oldForSameHost != null &&
+        !identical(oldForSameHost, app) &&
+        !identical(oldForSameHost, previousApp)) {
+      oldForSameHost.dispose();
+    }
     if (previousApp != null &&
         !identical(previousApp, app) &&
         !_apps.values.contains(previousApp)) {
@@ -613,23 +662,10 @@ class _DshMobileAppState extends State<DshMobileApp>
     }
   }
 
-  /// **切换电脑**（一台手机配多台电脑）：换凭据槽 → 重新装配 → 连新的。
+  /// 切换电脑时保留其它电脑的连接。复用已有实例或装配新实例时都要
+  /// 更换聊天页的 key，防止同名会话沿用上一台电脑的输入与滚动位置。
+  /// 见 .agents/notes/implemented/2026-12-18-chat-session-switch.md
   ///
-  /// 与 `_onPaired` 走**同一条线**（读槽 + 装配 + dispose 旧的），因为"切到另一台"
-  /// 与"刚配上那台"在系统里是同一件事：换一份凭据、换一份端点表、换一个界面桶。
-  /// 所以 `AppModel` 里**不存"当前是哪台"** —— 唯一真值是凭据槽的 `active`
-  /// 与本 State 的 `_credentials`。
-  ///
-  /// ## 三条已定案的边界（方案决策 6）
-  ///
-  /// 1. **先 close 旧的**：旧客户端的 `dispose()` 收掉 socket，电脑侧的占用位随之释放
-  ///    （下一次心跳之前就空）。这里先 dispose 再 `start()` 新的 —— 顺序反了会出现
-  ///    "两台同时在服务"。
-  /// 2. **立刻生效、不回滚**：`active` 与 `_credentials` 在这次调用里就换了，
-  ///    界面只会显示目标那台的数据（此刻是空的）。失败停在它的"未连接（原因）"，
-  ///    **不回到上一台** —— 回滚会让人以为切成功了。
-  /// 3. **绝不自动挑一台 / 不自动抢占**：这是用户点的；失败只给「重试连接」与
-  ///    「切回上一台」两个显式出口。
   /// **切换进行中**的闸：切换要开库、派生身份、拨号，全程几百毫秒到几秒。
   /// 这期间用户再点一次列表（或失败回退又触发一次切换），就会**同时装配两个
   /// `AppModel` 去拨同一台**——中转按 `(connectorId, deviceId)` 只留一条，
@@ -657,6 +693,7 @@ class _DshMobileAppState extends State<DshMobileApp>
   Future<void> _switchToLocked(String hostId) async {
     if (!mounted) return;
     final next = await pairingStore.load(hostId: hostId);
+    if (!mounted) return;
     if (next == null) {
       // 槽不完整（半份凭据 / 被别处删了）：停在原地并说明。
       _reportConnectionDefect(
@@ -670,54 +707,78 @@ class _DshMobileAppState extends State<DshMobileApp>
     final existingApp = _apps[hostId];
     if (existingApp != null) {
       try {
+        // 快速切回时先等该电脑的草稿写完，再替换它的 UiStateStore。
+        await existingApp.flushDrafts();
+        if (!mounted) return;
+        await existingApp.loadUiState();
+        if (!mounted) return;
         await pairingStore.activate(hostId);
       } catch (error) {
+        if (!mounted) return;
         _reportConnectionDefect(
           ProtocolException(ErrorCode.internal, '切换电脑失败：$error'),
         );
         return;
       }
-      await existingApp.loadUiState();
       if (!mounted) return;
       setState(() {
         _credentials = next;
         _app = existingApp;
+        _chatKey = GlobalKey<ChatPageState>();
         _previousHostId = previous;
       });
+      _setActiveHostInstance(existingApp);
+      unawaited(existingApp.refreshHostStateOnResume());
       return;
     }
 
     // **未常驻实例：先装配、后改 `active`**：装配是本地动作（开库 + 派生身份），失败时
     // `active` 还指着上一台 —— 下一次启动仍然起得来。
-    final app = await _assemble(next, _recovery.onTerminated, _isCurrentApp);
-    if (!mounted) return;
+    final app = await _assemble(
+      next,
+      _recovery.onTerminated,
+      _isCurrentApp,
+      _otherHostsWantKeepAlive,
+    );
     try {
+      if (mounted) await app.loadUiState();
+      if (!mounted) {
+        app.dispose();
+        return;
+      }
       // **换凭据槽**：`active` 指向新那台（槽本身早就写全了，这里只改指针）。
       await pairingStore.activate(hostId);
     } catch (error) {
       app.dispose();
+      if (!mounted) return;
       _reportConnectionDefect(
         ProtocolException(ErrorCode.internal, '切换电脑失败：$error'),
       );
       return;
     }
-    await app.loadUiState();
-    if (!mounted) return;
+    if (!mounted) {
+      app.dispose();
+      return;
+    }
     final previousApp = _app;
     final previousCredentials = _credentials;
     setState(() {
       _credentials = next;
       _app = app;
+      // 不同电脑可能使用相同的 sid，页面内的附件、监听器和滚动位置也要隔离。
+      _chatKey = GlobalKey<ChatPageState>();
       _previousHostId = previous;
     });
+    _setActiveHostInstance(app);
     // **先连新、成功后保留在 _apps**（多机并发在线）：切换的窗口里旧那台仍然在线，
     // 不会出现"两边都断"；失败则把旧的装回来，停在原来那台并说明原因。
     _pendingApp = app;
     try {
-      await app.start();
+      await _startPaired(app);
+      if (!mounted || _app != app) return;
       _apps[hostId] = app;
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || _app != app) return;
       app.dispose();
       _apps.remove(hostId);
       if (previous != null) {
@@ -727,10 +788,16 @@ class _DshMobileAppState extends State<DshMobileApp>
           // 指针回不去也只是下次启动落点不同；当前界面已回旧那台，不再报第二句。
         }
       }
+      if (!mounted || _app != app) return;
       setState(() {
         _app = previousApp;
+        _chatKey = GlobalKey<ChatPageState>();
         _credentials = previousCredentials;
       });
+      if (previousApp != null) {
+        _setActiveHostInstance(previousApp);
+        previousApp.syncSharedKeepAlive();
+      }
       _reportConnectionDefect(
         ProtocolException(ErrorCode.internal, '切换电脑失败：$error'),
       );
@@ -761,7 +828,11 @@ class _DshMobileAppState extends State<DshMobileApp>
     await store.open();
     await store.clearForHost(hostId);
     if (!mounted) return;
-    DshToast.show(_navContext, '已清除该电脑的本地缓存');
+    final target =
+        _apps[hostId] ?? (_credentials?.pcSignPubHex == hostId ? _app : null);
+    target?.clearLocalStoresInMemory(
+      reconnectIfServing: _credentials?.pcSignPubHex == hostId,
+    );
     if (_credentials?.pcSignPubHex == hostId) {
       await _app?.loadUiState();
     }
@@ -842,6 +913,12 @@ class _DshMobileAppState extends State<DshMobileApp>
     if (_app != null && !_apps.values.contains(_app)) {
       _app?.dispose();
     }
+    final notify = _sharedNotify;
+    if (notify != null && (_apps.isNotEmpty || _app != null)) {
+      unawaited(notify.cancelAll());
+      unawaited(notify.stopKeepAlive());
+    }
+    appErrorReporter.dispose();
     super.dispose();
   }
 
@@ -994,27 +1071,8 @@ class _DshMobileAppState extends State<DshMobileApp>
   BuildContext get _navContext => navigatorKey.currentState!.overlay!.context;
 
   Widget _body() {
-    // **系统返回：配对页按"取消"处理**（2026-11-04 用户："有些地方的返回没适配，
-    // 直接就退出到桌面了"）。配对页是 `_body()` 里的一支、不是一条路由 ——
-    // 它没有可 pop 的东西，不拦这一下就退出 App，看起来像"闪退"。
-    //
-    // 其余页面的返回一律放行：聊天页自己要拦的时候自己拦（`ChatPage` 的
-    // `PopScope`：子会话回父会话、抽屉先关），推送出来的页面由 Navigator 弹。
-    return PopScope<Object?>(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        if (_pairing) {
-          _closePairing();
-          return;
-        }
-        unawaited(SystemNavigator.pop());
-      },
-      child: _pageBody(),
-    );
-  }
-
-  Widget _pageBody() {
+    // 由当前页面处理返回，避免外层同时取消正在保存的配对。
+    // 见 .agents/notes/implemented/2026-12-18-pairing-boundaries.md
     if (_booting) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
@@ -1025,15 +1083,14 @@ class _DshMobileAppState extends State<DshMobileApp>
     // 配对页是**用户主动进来的**（点"连电脑"），不是"没配对就挡在这里"。
     if (_pairing) {
       return PairingPage(
+        onSave: _savePairing,
         onPaired: _onPaired,
         onCancel: _closePairing,
         // 两个缝在这里注入：UI 不认识 `package:http`，也不认识 WebSocket ——
         // 真实实现在 `platform/`，而"用哪个实现"只发生在装配点（本文件）。
         send: _httpSender,
         transportFor: _pairingTransport,
-        // **明文分两档**（`core/endpoint.dart`）：非公网一律放行；公网明文由配对页
-        // 的确认卡征得同意（那一步把电脑身份摆出来，地址是公网 `ws://` 时还会
-        // 明写"元数据可见"）。同意记录在 `_onPaired` 里落成用户级偏好。
+        // 公网明文由配对页在拨号前单独确认，收到配对回执后才保存同意记录。
         allowInsecureLocal: true,
         allowInsecurePublic: true,
         // **为什么会被送到这一页**：常驻横幅（身份被拒 / 手动重配各一句话）。
@@ -1217,6 +1274,12 @@ class _DshMobileAppState extends State<DshMobileApp>
         hasWallpaper: _wallpaper != null,
         onPickWallpaper: _pickWallpaper,
         onClearWallpaper: _clearWallpaper,
+        errorLog: appErrorLog,
+        autoUploadEnabled: appErrorReporter.autoUploadConfigured,
+        lastUploadedAtMs: () => appErrorReporter.lastUploadedAtMs,
+        lastUploadError: () => appErrorReporter.lastUploadError,
+        onUploadErrorLog: () => appErrorReporter.uploadPending(forceAll: true),
+        onClearErrorLog: appErrorReporter.clear,
       ),
     );
   }
@@ -1362,17 +1425,8 @@ class _DshMobileAppState extends State<DshMobileApp>
     if (app == null) return;
     await showConnectionActionsSheet(
       _navContext,
-      // 「当前连接」块（连接方式选择器第 1 步）：走的哪条 + 为什么没走首选。
-      // 与设置页顶部、聊天页顶栏入口同一块同一套说法（`connectionSummary`）。
-      connection: connectionSummary(
-        state: app.connection,
-        active: app.activeEndpoint,
-        endpoints: app.endpoints,
-        attemptOf: app.attemptOf,
-        hint: app.connectionHint,
-        detail: app.busyOccupant,
-        userDisconnected: app.userDisconnected,
-      ),
+      app: app,
+      onReconnect: () => unawaited(app.reconnectLink()),
       // **换电脑**（与聊天页顶栏那个 sheet 同一份缝）。
       hostSwitch: _hostSwitchSeam,
       onAddHost: _addHost,
@@ -1428,6 +1482,10 @@ class _DshMobileAppState extends State<DshMobileApp>
   ///
   /// **不加静默兜底**：映射不到的动作照实显示，绝不"试试看继续重连"。
   void _reportConnectionDefect(ProtocolException error) {
+    appErrorLog.record(
+      category: 'conn',
+      message: '连接失败：${error.code.wire}：${error.message}',
+    );
     DshToast.show(
       _navContext,
       '连接失败：${error.code.wire}：${error.message}',
@@ -1647,13 +1705,17 @@ class _DshMobileAppState extends State<DshMobileApp>
   Future<void> _reassembleUnpaired() async {
     if (!mounted) return;
     final app = await _assembleWithoutCredentials(_recovery.onTerminated);
-    if (!mounted) return;
+    if (!mounted) {
+      app.dispose();
+      return;
+    }
     setState(() {
       // 同 `_onPaired`：旧客户端持着传输层，换掉前必须 dispose，
       // 否则旧连接一直挂在电脑侧（重配对 / 断开后的"幽灵连接"）。
       _app?.dispose();
       _credentials = null;
       _app = app;
+      _chatKey = GlobalKey<ChatPageState>();
     });
   }
 }
@@ -1714,6 +1776,7 @@ Future<AppModel> _assembleWithoutCredentials([
     readLocalItems: (sid) => store.itemsOf(sid),
     // 没配对也照样能查更新（版本与连接无关）。
     latestAppTag: fetchLatestAppUpdate,
+    errorLog: appErrorLog,
     onConnectionTerminated: onConnectionTerminated,
     client: createSyncClient(
       SyncClientDeps(
@@ -1793,6 +1856,7 @@ Future<AppModel> _assemble(
   // 抛上来时照直转给 `_recovery`，会去清凭据、回配对页 —— 那是上一台的结局，
   // 不该由它决定这一台。装配点（State 里）用 `identical(app, _app)` 作判据。
   bool Function(AppModel)? stillCurrent,
+  bool Function(AppModel)? otherHostsKeepAlive,
 ]) async {
   // 本地库：**先开库再装配**。条目与水位都落在这里（契约 §8.3 的 schema
   // 定义在 `data/store.dart`，驱动是 sqflite —— 三端同源、只有驱动分叉）。
@@ -1939,9 +2003,14 @@ Future<AppModel> _assemble(
     client: client,
     // 冷启动读回本地条目（判据见 `core/session_restore.dart`）。
     readLocalItems: (sid) => store.itemsOf(sid),
-    // 通知与后台保活：端口在 `core/`、实现按端选（`platform/notify_factory.dart`）。
-    notify: createNotifyPort(),
+    // 通知与后台保活：全应用共享同一个通道实例，避免多机并发覆盖原生回调。
+    notify: _getSharedNotify(),
     ownsNotifyLifecycle: false,
+    noticeScope: credentials.pcSignPubHex,
+    otherHostsKeepAlive: otherHostsKeepAlive == null
+        ? null
+        : () => otherHostsKeepAlive(app),
+    errorLog: appErrorLog,
     // 端点表交给 `AppModel` 当所有者：界面要读、设置页要改，而上面的
     // `EndpointTransport` 每次 `connect()` 经 `appRef` 现读它。
     endpoints: credentials.endpoints,

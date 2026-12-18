@@ -157,6 +157,7 @@ void main() {
           status: 'running',
           startedAt: 1000,
           outputTotal: 0,
+          sid: 'sid_A',
         ),
         from: 0,
       ),
@@ -206,7 +207,7 @@ void main() {
     app.dispose();
   });
 
-  test('老连接器（帧不带 sid）：退回归到当前会话', () async {
+  test('帧不带 sid：不串会话（不挂进当前会话桶）', () async {
     final client = _JobClient(onCall: (m, p) => null);
     final app = AppModel(client: client);
     await app.start();
@@ -229,7 +230,8 @@ void main() {
     );
     await Future<void>.delayed(Duration.zero);
 
-    expect(app.jobsOf('sid_B').map((j) => j.id), ['j8']);
+    expect(app.jobsOf('sid_A'), isEmpty);
+    expect(app.jobsOf('sid_B'), isEmpty);
     app.dispose();
   });
 

@@ -30,8 +30,7 @@ class PairingOffer {
     String payload, {
     bool allowInsecureLocal = false,
 
-    /// 公网明文（用户自部署中转）：**只由"用户看过电脑身份并确认"的那一步**
-    /// 传 true（配对页的确认按钮），不是全局默认。
+    /// 允许解析公网明文地址以展示给用户。实际拨号前须另行征得同意。
     bool allowInsecurePublic = false,
   }) {
     final Object? parsed;
@@ -100,6 +99,19 @@ class PairingOffer {
   // Note: 为什么二维码里带局域网地址 —— 见
   // `.agents/notes/implemented/2026-11-03-pairing-without-relay.md`
   final List<String> lanUrls;
+
+  /// 拨号前逐一告知用户，包含二维码里作为直连地址提供的公网端点。
+  Set<String> get publicPlaintextUrls => {
+    for (final url in [...lanUrls, relayUrl])
+      if (_isPublicPlaintext(url)) url,
+  };
+
+  bool get hasPublicPlaintextRelay => _isPublicPlaintext(relayUrl);
+
+  static bool _isPublicPlaintext(String url) {
+    final uri = Uri.parse(url);
+    return uri.scheme == 'ws' && !isPrivateOrLoopback(uri.host);
+  }
 
   Future<String> codeHash() => sha256Hex(code);
   Future<String> pairingId() async => base64UrlNoPad(

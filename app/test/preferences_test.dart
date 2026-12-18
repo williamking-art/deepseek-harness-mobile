@@ -53,6 +53,18 @@ class _PrefClient extends FakeSyncClient {
 }
 
 void main() {
+  test('公网明文偏好写入失败时不更新内存，下一次仍会写盘', () async {
+    final store = _FakePrefs()..failWrite = true;
+    final app = AppModel(client: _PrefClient(), prefs: store);
+    addTearDown(app.dispose);
+    await expectLater(app.setAllowPlaintextPublic(true), throwsStateError);
+    expect(app.allowPlaintextPublic, isFalse);
+    store.failWrite = false;
+    await app.setAllowPlaintextPublic(true);
+    expect(app.allowPlaintextPublic, isTrue);
+    expect(store.rows['net.allow_plaintext_public'], '1');
+  });
+
   test('线值 ↔ 枚举双向；怪值返回 null（调用方保持默认）', () {
     expect(TranscriptView.fromWire('fully-open'), TranscriptView.fullyOpen);
     expect(TranscriptView.fullyOpen.wire, 'fully-open');
@@ -115,6 +127,7 @@ class _FakePrefs implements PreferenceStore {
 
   final Map<String, Object?> rows;
   final List<String> writes = [];
+  bool failWrite = false;
 
   @override
   Future<String?> read(String key) async => rows[key] as String?;
@@ -129,6 +142,7 @@ class _FakePrefs implements PreferenceStore {
 
   @override
   Future<void> write(String key, String value) async {
+    if (failWrite) throw StateError('模拟存储写入失败');
     writes.add(key);
     rows[key] = value;
   }

@@ -10,8 +10,8 @@ import 'errors.dart';
 /// - **公网**：[allowInsecurePublic]，**只给用户显式确认过的自部署中转**。
 ///
 /// 两档的安全前提同一条：握手提供双向身份认证（公钥在配对时钉死，契约 §12.1），
-/// 握手之后**每一帧都 AEAD 封箱**（`core/box.dart`）。所以明文的代价是
-/// **元数据可见**（帧的大小与时序），不是"内容能被读"。WSS 保护的是那一层元数据。
+/// 握手后的业务内容由 AEAD 保护（`core/box.dart`）。明文会暴露帧大小与时序，
+/// 也不保护握手前的 HTTP 换票请求（含已配对设备的 Bearer 令牌）。
 ///
 /// 判据从"仅回环"扩到"回环 + 私网 + CGNAT + link-local + ULA"的取舍见
 /// `.agents/notes/implemented/2026-10-14-endpoint-switching-lan-direct.md`；

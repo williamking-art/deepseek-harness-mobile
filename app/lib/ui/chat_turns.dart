@@ -33,6 +33,13 @@ import 'dsh_sheet.dart';
 import 'dsh_shimmer.dart';
 import 'tool_views.dart';
 
+/// 卡片展开/收起通知：用于通知外层对话流在用户点开思考/过程卡时冻结页面位置。
+class CardExpandNotification extends Notification {
+  const CardExpandNotification(this.expanded, {this.token});
+  final bool expanded;
+  final Object? token;
+}
+
 /// 用户消息（`.turn--u`）。
 class UserTurn extends StatelessWidget {
   const UserTurn(
@@ -40,6 +47,8 @@ class UserTurn extends StatelessWidget {
     super.key,
     this.attachmentCount = 0,
     this.steering = false,
+    this.pending = false,
+    this.queued = false,
   });
 
   final String text;
@@ -50,6 +59,12 @@ class UserTurn extends StatelessWidget {
 
   /// 这是一条插话（轮次跑到一半插进去的）。
   final bool steering;
+
+  /// 本地乐观发送中（尚未收到电脑侧确认）。
+  final bool pending;
+
+  /// 是否在排队等待本轮结束。
+  final bool queued;
 
   @override
   Widget build(BuildContext context) {
@@ -141,6 +156,17 @@ class UserTurn extends StatelessWidget {
                       child: Text(
                         '$attachmentCount 个附件（手机上不显示）',
                         style: TextStyle(fontSize: 11, color: c.labelTertiary),
+                      ),
+                    ),
+                  if (pending)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        queued ? '已排队 · 等待本轮结束' : '发送中…',
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: c.labelTertiary,
+                        ),
                       ),
                     ),
                 ],
@@ -391,7 +417,12 @@ class _ToolCardState extends State<ToolCard> {
             // 与助手正文的冷色底区分开（一眼看出"这不是模型说的话"）。
             color: c.roleToolBg,
             child: InkWell(
-              onTap: hasDetail ? () => setState(() => _open = !_open) : null,
+              onTap: hasDetail
+                  ? () {
+                      setState(() => _open = !_open);
+                      CardExpandNotification(_open, token: this).dispatch(context);
+                    }
+                  : null,
               child: Container(
                 // `.tool-r { min-height:52; padding:13px 14px; gap:10 }`
                 constraints: const BoxConstraints(minHeight: 52),
@@ -654,7 +685,12 @@ class _CommandCardState extends State<CommandCard> {
             keepPreviewWhenOpen: true,
             preview: widget.summary,
             previewColor: failed ? c.error : null,
-            onTap: hasDetail ? () => setState(() => _open = !_open) : null,
+            onTap: hasDetail
+                ? () {
+                    setState(() => _open = !_open);
+                    CardExpandNotification(_open, token: this).dispatch(context);
+                  }
+                : null,
           ),
           if (open)
             Container(
@@ -905,7 +941,12 @@ class _CompactionRowState extends State<CompactionRow> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           InkWell(
-            onTap: hasSummary ? () => setState(() => _open = !_open) : null,
+            onTap: hasSummary
+                ? () {
+                    setState(() => _open = !_open);
+                    CardExpandNotification(_open, token: this).dispatch(context);
+                  }
+                : null,
             child: Row(
               children: [
                 DshIcon('compact', size: 14, color: c.roleAssistant),
@@ -1629,7 +1670,10 @@ class _CollapsibleNoteState extends State<_CollapsibleNote> {
           label: widget.label,
           open: _open,
           preview: widget.collapsedPreview,
-          onTap: () => setState(() => _open = !_open),
+          onTap: () {
+            setState(() => _open = !_open);
+            CardExpandNotification(_open, token: this).dispatch(context);
+          },
         ),
         if (_open) _body(context.dshColors),
       ],

@@ -17,34 +17,36 @@ const String kReleaseRepo = 'Imzl-zl/deepseek-harness-mobile';
 ///
 /// 失败**抛异常**（由调用方记成 `AppUpdate.error`）：
 /// "查不到"和"已是最新"必须能分开。
-Future<AppUpdateInfo?> fetchLatestAppUpdate({http.Client? client}) async {
+Future<AppUpdateInfo?> fetchLatestAppUpdate({
+  http.Client? client,
+  String? versionEndpoint,
+}) async {
   final owned = client == null;
   final active = client ?? http.Client();
+  final customEndpoint = versionEndpoint ?? kAppVersionEndpoint;
   try {
-    // 1. 若配置了自定义更新镜像，优先请求
-    if (kAppVersionEndpoint.isNotEmpty) {
-      try {
-        final response = await active
-            .get(
-              Uri.parse(kAppVersionEndpoint),
-              headers: const {
-                'accept': 'application/json',
-                'user-agent': 'dsh-mobile-app',
-              },
-            )
-            .timeout(const Duration(seconds: 4));
-        if (response.statusCode == 200) {
-          final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-          if (decoded is Map && decoded['version'] is String) {
-            final version = (decoded['version'] as String).replaceFirst('v', '');
-            final url = decoded['url'] as String?;
-            final changelog = decoded['changelog'] as String?;
-            return AppUpdateInfo(version: version, url: url, changelog: changelog);
-          }
-        }
-      } catch (_) {
-        // 自定义镜像不可达时，静默回退 GitHub
+    // 1. 若配置了自定义更新镜像，只向自定义地址请求，绝不回退官方 GitHub
+    if (customEndpoint.isNotEmpty) {
+      final response = await active
+          .get(
+            Uri.parse(customEndpoint),
+            headers: const {
+              'accept': 'application/json',
+              'user-agent': 'dsh-mobile-app',
+            },
+          )
+          .timeout(const Duration(seconds: 4));
+      if (response.statusCode != 200) {
+        throw Exception('检查更新失败：HTTP ${response.statusCode}');
       }
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! Map || decoded['version'] is! String) {
+        throw const FormatException('更新清单格式无效：缺少 version 字段');
+      }
+      final version = (decoded['version'] as String).replaceFirst('v', '');
+      final url = decoded['url'] as String?;
+      final changelog = decoded['changelog'] as String?;
+      return AppUpdateInfo(version: version, url: url, changelog: changelog);
     }
 
     // 2. 查官方 GitHub Releases

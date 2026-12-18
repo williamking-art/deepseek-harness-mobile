@@ -67,6 +67,13 @@ class _PluginsPageHostState extends State<PluginsPageHost> {
   PluginJob? _job;
   Timer? _poll;
 
+  /// 是否展开 DSH 本体 / 未归属到包的「其他插件」（默认收起，避免 200+ 内置项刷屏）。
+  bool _showOthers = false;
+  bool _onlyEnabled = false;
+
+  final TextEditingController _search = TextEditingController();
+  String _query = '';
+
   @override
   void initState() {
     super.initState();
@@ -77,6 +84,7 @@ class _PluginsPageHostState extends State<PluginsPageHost> {
   @override
   void dispose() {
     _poll?.cancel();
+    _search.dispose();
     // 居中提示是 overlay 级的静态状态：页面拆了必须收掉，否则它会在别的页面上飘。
     DshCenterNotice.dismiss();
     super.dispose();
@@ -235,6 +243,77 @@ class _PluginsPageHostState extends State<PluginsPageHost> {
                     onDismiss: () => setState(() => _job = null),
                   ),
                 ),
+              if (widget.app.pluginsLoaded &&
+                  (widget.app.pluginBundles.isNotEmpty ||
+                      widget.app.plugins.isNotEmpty))
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      TextField(
+                        controller: _search,
+                        onChanged: (v) => setState(() => _query = v),
+                        style: TextStyle(fontSize: 13, color: c.labelPrimary),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          hintText: '搜索插件名称或包名…',
+                          hintStyle: TextStyle(
+                            fontSize: 13,
+                            color: c.labelTertiary,
+                          ),
+                          prefixIcon: Padding(
+                            padding: const EdgeInsets.only(left: 10, right: 6),
+                            child: DshIcon(
+                              'search',
+                              size: 14,
+                              color: c.labelTertiary,
+                            ),
+                          ),
+                          prefixIconConstraints: const BoxConstraints(
+                            minWidth: 32,
+                            minHeight: 32,
+                          ),
+                          suffixIcon: _query.isEmpty
+                              ? null
+                              : IconButton(
+                                  icon: DshIcon(
+                                    'close',
+                                    size: 13,
+                                    color: c.labelTertiary,
+                                  ),
+                                  onPressed: () {
+                                    _search.clear();
+                                    setState(() => _query = '');
+                                  },
+                                ),
+                          filled: true,
+                          fillColor: c.layer2,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: BorderSide(color: c.borderL2),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: BorderSide(color: c.borderL2),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      FilterChip(
+                        label: const Text('仅看已启用'),
+                        selected: _onlyEnabled,
+                        onSelected: (v) => setState(() => _onlyEnabled = v),
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ],
+                  ),
+                ),
               Expanded(
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
@@ -313,33 +392,150 @@ class _PluginsPageHostState extends State<PluginsPageHost> {
       }
     }
 
+    bool matchesRow(PluginRow r, String query) =>
+        r.displayName.toLowerCase().contains(query) ||
+        r.moduleName.toLowerCase().contains(query) ||
+        r.description.toLowerCase().contains(query);
+
+    final q = _query.trim().toLowerCase();
+    final filteredBundles = <({PluginBundle bundle, List<PluginRow> rows})>[];
+    for (final b in bundles) {
+      final allChildRows = rowsOf[b.name] ?? const <PluginRow>[];
+      final scopedRows = _onlyEnabled
+          ? allChildRows.where((r) => r.enabled).toList(growable: false)
+          : allChildRows;
+      if (q.isEmpty) {
+        if (!_onlyEnabled || b.enabled || scopedRows.isNotEmpty) {
+          filteredBundles.add((bundle: b, rows: scopedRows));
+        }
+        continue;
+      }
+      final bundleMatches =
+          b.name.toLowerCase().contains(q) ||
+          b.shortName.toLowerCase().contains(q);
+      if (bundleMatches) {
+        if (!_onlyEnabled || b.enabled || scopedRows.isNotEmpty) {
+          filteredBundles.add((bundle: b, rows: scopedRows));
+        }
+      } else {
+        final matchedRows = scopedRows
+            .where((r) => matchesRow(r, q))
+            .toList(growable: false);
+        if (matchedRows.isNotEmpty) {
+          filteredBundles.add((bundle: b, rows: matchedRows));
+        }
+      }
+    }
+
+    final filteredOrphans = orphans
+        .where(
+          (r) => (!_onlyEnabled || r.enabled) && (q.isEmpty || matchesRow(r, q)),
+        )
+        .toList(growable: false);
+
+    if ((q.isNotEmpty || _onlyEnabled) &&
+        filteredBundles.isEmpty &&
+        filteredOrphans.isEmpty) {
+      return const [
+        _Empty(
+          icon: 'search',
+          title: '没有匹配的插件',
+          body: '换个关键词试试，或重置筛选条件查看全部插件。',
+        ),
+      ];
+    }
+
+    final collapseOrphans =
+        q.isEmpty &&
+        !_onlyEnabled &&
+        (bundles.isNotEmpty || orphans.length > 20);
+    final showOrphanList = !collapseOrphans || _showOthers;
+
     return [
-      if (bundles.isNotEmpty) ...[
-        _SectionLabel('${plugins.length} 个插件 · ${bundles.length} 个包'),
-        for (final bundle in bundles)
+      if (filteredBundles.isNotEmpty) ...[
+        _SectionLabel('已安装 ${filteredBundles.length} 个插件包'),
+        for (final entry in filteredBundles)
           _BundleCard(
-            bundle: bundle,
-            rows: rowsOf[bundle.name] ?? const <PluginRow>[],
+            bundle: entry.bundle,
+            rows: entry.rows,
             onToggle: (row, enabled) => unawaited(_toggle(row, enabled)),
             // **装着的包都有卸载**（不看 `removable`）：没装的本来就没得卸。
-            onRemove: bundle.installed
-                ? () => unawaited(_askRemove(bundle))
+            onRemove: entry.bundle.installed
+                ? () => unawaited(_askRemove(entry.bundle))
                 : null,
           ),
       ],
-      if (orphans.isNotEmpty) ...[
-        const _SectionLabel('其他插件'),
-        for (final row in orphans)
-          _PluginCard(
-            row: row,
-            onToggle: (enabled) => unawaited(_toggle(row, enabled)),
+      if (filteredOrphans.isNotEmpty) ...[
+        if (collapseOrphans)
+          _OthersToggleRow(
+            count: filteredOrphans.length,
+            expanded: _showOthers,
+            onTap: () => setState(() => _showOthers = !_showOthers),
+          )
+        else
+          _SectionLabel(
+            q.isEmpty && !_onlyEnabled
+                ? '其他插件'
+                : '匹配的内置 / 其他插件（${filteredOrphans.length}）',
           ),
+        if (showOrphanList)
+          for (final row in filteredOrphans)
+            _PluginCard(
+              row: row,
+              onToggle: (enabled) => unawaited(_toggle(row, enabled)),
+            ),
       ],
     ];
   }
 }
 
 /// 安装对话框（自己持有输入框 controller，自己释放）。
+class _OthersToggleRow extends StatelessWidget {
+  const _OthersToggleRow({
+    required this.count,
+    required this.expanded,
+    required this.onTap,
+  });
+
+  final int count;
+  final bool expanded;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.dshColors;
+    return Padding(
+      padding: const EdgeInsets.only(top: 12, bottom: 6),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '内置 / 其他插件（$count）',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    color: c.labelSecondary,
+                  ),
+                ),
+              ),
+              DshIcon(
+                expanded ? 'chevronUp' : 'chevronDown',
+                size: 14,
+                color: c.labelTertiary,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _InstallDialog extends StatefulWidget {
   const _InstallDialog();
 

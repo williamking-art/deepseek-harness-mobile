@@ -493,9 +493,15 @@ class PairingStore {
   ///
   /// 顺序：**当前那台最前**，其余按 hostId 字典序 —— 那台是"我正连着的"，
   /// 用户在列表里第一眼要找的就是它。
-  Future<List<PairedHost>> hosts() async {
+  Future<List<PairedHost>> hosts() async => (await loadWithHosts()).hosts;
+
+  /// 启动和配对完成时只读取一次安全存储，凭据与可切换电脑取自同一份数据。
+  /// 见 .agents/notes/implemented/2026-12-18-mobile-lifecycle.md
+  Future<({PairedCredentials? credentials, List<PairedHost> hosts})>
+  loadWithHosts({String? hostId}) async {
     final values = await _secure.readAll();
     final active = values[activeKey] ?? '';
+    final target = hostId == null || hostId.isEmpty ? active : hostId;
     final ids = <String>{};
     for (final key in values.keys) {
       if (!key.startsWith(keyPrefix) || key == activeKey) continue;
@@ -504,24 +510,30 @@ class PairingStore {
       if (dot <= 0) continue;
       ids.add(rest.substring(0, dot));
     }
-    final rows =
-        <PairedHost>[
-          for (final id in ids)
-            if (_decodeSlot(values, id) != null)
-              PairedHost(
-                hostId: id,
-                name: values[slotKey(id, hostNameField)],
-                customName: values[slotKey(id, customNameField)],
-                lastConnectedAt: _parseInstant(
-                  values[slotKey(id, lastConnectedAtField)],
-                ),
-              ),
-        ]..sort((a, b) {
-          if (a.hostId == active) return -1;
-          if (b.hostId == active) return 1;
-          return a.hostId.compareTo(b.hostId);
-        });
-    return rows;
+    final rows = <PairedHost>[];
+    PairedCredentials? credentials;
+    for (final id in ids) {
+      final slot = _decodeSlot(values, id);
+      if (slot == null) continue;
+      if (id == target) credentials = slot;
+      rows.add(
+        PairedHost(
+          hostId: id,
+          name: values[slotKey(id, hostNameField)],
+          customName: values[slotKey(id, customNameField)],
+          lastConnectedAt: _parseInstant(
+            values[slotKey(id, lastConnectedAtField)],
+          ),
+        ),
+      );
+    }
+    rows.sort((a, b) {
+      if (a.hostId == b.hostId) return 0;
+      if (a.hostId == active) return -1;
+      if (b.hostId == active) return 1;
+      return a.hostId.compareTo(b.hostId);
+    });
+    return (credentials: credentials, hosts: rows);
   }
 
   /// 把**当前槽**切到 [hostId]：只写 `active`，不重写槽、不动别的电脑。

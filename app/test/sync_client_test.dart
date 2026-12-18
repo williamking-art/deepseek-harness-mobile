@@ -1102,6 +1102,74 @@ void main() {
       await client.close();
     });
 
+    test('手动断开后即使跨过退避期也不能偷偷重拨', () async {
+      final f = buildDeps();
+      final client = createSyncClient(f.deps);
+      addTearDown(client.close);
+      await client.start();
+      await answerHello(f.transport);
+      await (client as LinkControl).disconnect();
+      f.clock.advance(5000);
+      await pump();
+      expect(f.transport.connectCount, 1);
+      expect(f.clock.pending, 0);
+      await client.setAppState(AppState.foreground);
+      expect(f.transport.connectCount, 1);
+      await client.reconnect();
+      expect(f.transport.connectCount, 2);
+    });
+
+    test('后台断开不留退避定时器，在后台迟到的 start 也不拨号', () async {
+      final f = buildDeps();
+      final client = createSyncClient(f.deps);
+      addTearDown(client.close);
+      await client.start();
+      await answerHello(f.transport);
+      await client.setAppState(AppState.background);
+      expect(f.clock.pending, 0);
+      await client.start();
+      f.clock.advance(60000);
+      expect(client.state, ConnectionState.idle);
+      expect(f.transport.connectCount, 1);
+      await client.setAppState(AppState.foreground);
+      expect(f.transport.connectCount, 2);
+    });
+
+    test('后台声明还在写时立刻恢复前台，旧回调不能断开当前连接', () async {
+      final f = buildDeps();
+      final client = createSyncClient(f.deps);
+      addTearDown(client.close);
+      await client.start();
+      await answerHello(f.transport);
+      final pause = client.setAppState(AppState.background);
+      await client.setAppState(AppState.foreground);
+      await pause;
+      await pump();
+      expect(client.state, ConnectionState.serving);
+      expect(f.transport.connectCount, 1);
+      final hellos = (client as SyncClientProbe).sentRequests.where(
+        (envelope) => envelope['method'] == 'sync.hello',
+      );
+      expect((hellos.last['params'] as Map)['app'], 'foreground');
+    });
+
+    test('主动重连遇到弱网时只保留当前轮的退避', () async {
+      final f = buildDeps();
+      final client = createSyncClient(f.deps);
+      addTearDown(client.close);
+      await client.start();
+      await answerHello(f.transport);
+      f.transport.failConnect = true;
+      await client.reconnect();
+      expect(client.state, ConnectionState.backoff);
+      expect(f.clock.pending, 1);
+      await client.start();
+      expect(f.clock.pending, 1);
+      f.clock.advance(2000);
+      await pump();
+      expect(f.transport.connectCount, 4);
+    });
+
     test('切后台主动断开并停在 idle；回前台重新连', () async {
       final f = buildDeps();
       final client = createSyncClient(f.deps);
@@ -1137,13 +1205,13 @@ void main() {
       // 而它只在构造时建一次、`_connect()` **不重置它**。
       //
       // 时序要算准才暴露得出来（第一次写这条用例时算错了，它"通过"了但什么都没验到）：
-      // 心跳 60 s、半开阈值 120 s、判定周期 15 s。
+      // 心跳 60 s、半开阈值 120 s。
       // - t=60 s：发过一次 ping（它重置了 `_lastFrameAt`），此后 `_pingedInThisIdle`
       //   挡住新 ping，于是沉默开始累积；
       // - t=178 s：沉默 118 s（**还差 2 s 到阈值**，所以这时断开是合法的 ——
       //   真到 120 s 的话半开早就把它关了）；
-      // - 断开 + 退避 1 s → t=179 s 重连，`_startTicking()` 取消旧 tick 并重排到 t=194 s；
-      // - t=194 s 那次 tick：**不重置**的话沉默算成 134 s ≥ 120 s → 立刻判半开
+      // - 断开 + 退避 1 s → t=179 s 重连，下一次心跳检查在 t=239 s；
+      // - t=239 s 那次检查：**不重置**的话沉默算成 179 s ≥ 120 s → 立刻判半开
       //   （症状是"刚重连上就被踢"，然后退避→重连→再被踢，抖个不停）。
       final f = buildDeps();
       final client = createSyncClient(f.deps);
@@ -1160,12 +1228,13 @@ void main() {
       await pump();
       expect(client.state, ConnectionState.handshake, reason: '重连应进握手');
 
-      // 新连接的一个判定周期：沉默只该从**重连那一刻**算（15 s < 120 s）。
-      f.clock.advance(15000);
+      await answerHello(f.transport);
+      // 新连接的一个心跳周期：沉默只该从**重连那一刻**算。
+      f.clock.advance(60000);
       await pump();
       expect(
         client.state,
-        ConnectionState.handshake,
+        ConnectionState.serving,
         reason: '旧连接沉默的 118 s 不能算到新连接头上（否则刚连上就被踢）',
       );
 
@@ -1174,6 +1243,31 @@ void main() {
   });
 
   group('心跳与半开（契约 §2.2、§9）', () {
+    test('空闲连接首分钟只调度一次心跳检查，活动帧会推迟探针', () async {
+      final f = buildDeps();
+      final client = createSyncClient(f.deps);
+      addTearDown(client.close);
+      await client.start();
+      await answerHello(f.transport);
+      final count = f.clock.delays.length;
+      f.clock.advance(59000);
+      expect(f.clock.delays.length, count);
+      f.transport.feed(
+        '${jsonEncode({'v': 1, 't': 'presence', 'computer': 'online'})}\n',
+      );
+      await pump();
+      f.clock.advance(60000 - 1);
+      await pump();
+      expect(f.transport.frameOf('ping'), isNull);
+      f.clock.advance(1);
+      await pump();
+      expect(f.transport.frameOf('ping'), isNotNull);
+      f.clock.advance(119999);
+      expect(client.state, ConnectionState.serving);
+      f.clock.advance(1);
+      expect(client.state, ConnectionState.backoff);
+    });
+
     test('空闲满一个心跳周期发 ping（走定时器，不靠真等 60 s）', () async {
       final f = buildDeps();
       final client = createSyncClient(f.deps);
@@ -1181,7 +1275,7 @@ void main() {
       await answerHello(f.transport);
       expect(client.state, ConnectionState.serving);
 
-      // 判定周期是心跳的 1/4 = 15 s；推进 60 s 应发出 ping。
+      // 推进 60 s 应发出 ping。
       f.clock.advance(60000);
       // 封箱是异步的（`_sendFrame` 里 `unawaited(...)`），所以要放一个微任务
       // 让那一帧真正落到发件口上 —— 否则 `sentFrames` 里还没有它。

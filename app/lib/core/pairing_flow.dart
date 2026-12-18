@@ -45,6 +45,8 @@
 /// （协议）与装配层注入的 [PairingTransportFactory]（真实 socket）。
 library;
 
+import 'dart:async';
+
 import 'crypto.dart';
 import 'endpoint.dart';
 import 'errors.dart';
@@ -106,7 +108,8 @@ class PairingAttempt {
         previousPairingId: previousPairingId,
       );
     } finally {
-      await _channel.close();
+      // close 同步解除订阅和计时器。不要让 socket 关闭阻塞凭据保存或覆盖提交结果。
+      unawaited(_channel.close().catchError((Object _) {}));
     }
   }
 
@@ -143,12 +146,16 @@ Future<PairingAttempt> beginPairing({
   Duration handshakeTimeout = pairingHandshakeTimeout,
   bool allowInsecureLocal = false,
 
-  /// 公网明文（用户自部署中转）：由配对页"看过电脑身份并确认"的那一步传 true。
+  /// 配对页在发起任何公网明文请求前征得用户同意。
   bool allowInsecurePublic = false,
 
   /// 本机当前的局域网 IPv4（`platform/lan_address.dart`）；只用于排序。
   String? myIpv4,
 }) async {
+  // 直连不经过 PairingClient，也要在任何拨号之前检查同意状态。
+  if (!allowInsecurePublic && offer.publicPlaintextUrls.isNotEmpty) {
+    throw const ProtocolException(ErrorCode.badFrame, '请先确认是否允许公网明文连接');
+  }
   final candidate = offer.candidate(identity, deviceName);
   final devId = await candidate.deviceId();
 
@@ -197,12 +204,13 @@ Future<PairingAttempt> beginPairing({
       return attemptFor(channel, PairingDial.lan, endpoint.url);
     } catch (error) {
       // 这一条不通：收干净再试下一条（半开的 socket 留着只会占端口与超时预算）。
-      await channel.close();
+      await channel.close().catchError((Object _) {});
       lanFailures.add('${endpoint.url}：$error');
     }
   }
 
   // ---- ② 回落中转（跨网 / 没有局域网地址 / 局域网全拨不通）----
+  PairingChannel? relayChannel;
   try {
     onStage?.call(lanFailures.isEmpty ? '换票…' : '局域网没通，改用中转…');
     // 首配这一跳**没有令牌**：凭据就是公开邀请 + 候选公钥。这一条是整条链能起步的原因
@@ -218,12 +226,14 @@ Future<PairingAttempt> beginPairing({
     ).ticketByOffer(candidate);
 
     onStage?.call('连接电脑…');
-    final channel = channelFor(deviceUpgradeUrl(offer.relayUrl, ticket.ticket));
-    await channel.open();
+    relayChannel = channelFor(deviceUpgradeUrl(offer.relayUrl, ticket.ticket));
+    await relayChannel.open();
 
     onStage?.call('等待你确认');
-    return attemptFor(channel, PairingDial.relay, offer.relayUrl);
+    return attemptFor(relayChannel, PairingDial.relay, offer.relayUrl);
   } catch (error, stack) {
+    // 没有返回 PairingAttempt 时，只有这里能释放握手订阅、定时器和 socket。
+    await relayChannel?.close().catchError((Object _) {});
     // 局域网那几条失败过的话，**在原因前面点出来**：否则用户看到"请让电脑重新出码"，
     // 而真因是"手机不在那个 WiFi"。
     _rethrowWithLanNote(error, stack, lanFailures);

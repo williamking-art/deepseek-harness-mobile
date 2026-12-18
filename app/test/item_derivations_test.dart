@@ -115,6 +115,27 @@ void main() {
   });
 
   group('fileMentionsOf', () {
+    test('非助手条目不读取历史列表', () {
+      final d = ItemDerivations(() => fail('过程行和工具行不应触发全表派生'));
+      expect(d.fileMentionsOf(_process(1)), isNull);
+      expect(d.fileMentionsOf(_write(1, 'a.ts', turn: 1)), isNull);
+    });
+
+    test('可见消息复用结果，换快照后同一轮的命中和空结果都失效', () {
+      final message = _assistant('m', turn: 1, text: '查看 `a.ts`');
+      var rows = <ChatItem>[_process(1), message];
+      final d = ItemDerivations(() => rows);
+      expect(d.fileMentionsOf(message), isNull);
+      rows = [_write(1, 'src/a.ts', turn: 1), ...rows];
+      final first = d.fileMentionsOf(message);
+      expect(first, {'a.ts': 'src/a.ts'});
+      expect(d.fileMentionsOf(message), same(first));
+      rows = [_write(1, 'lib/a.ts', turn: 1), _process(1), message];
+      expect(d.fileMentionsOf(message), {'a.ts': 'lib/a.ts'});
+      rows = [...rows, _assistant('later', turn: 1, text: '补充说明')];
+      expect(d.fileMentionsOf(message), isNull);
+    });
+
     test('只对**收口那一轮**的最后一条助手正文给提及表', () {
       // 提及只认**这一轮产出过**的路径（`knownPaths: producedPathsOf(turn)`），
       // 所以要先有一条成功的变更调用把 `b.ts` 产出来。

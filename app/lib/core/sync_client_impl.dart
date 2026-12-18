@@ -62,16 +62,12 @@ class _SyncClient
   _SyncClient(this._deps)
     : _machine = ConnectionMachine(),
       _backoff = _deps.backoff ?? Backoff(),
-      _keepalive =
-          _deps.keepalive ??
-          Keepalive(heartbeat: _deps.keepalive?.halfOpenAfterMs) {
+      _keepalive = _deps.keepalive ?? Keepalive() {
     _stateController = StreamController<ConnectionState>.broadcast(
       onListen: () => _stateController.add(_machine.state),
     );
-    _machine.onChange((from, to) {
-      _deps.session; // 状态变化不直接动会话，订阅面自己按 sid 处理。
+    _machine.onChange((_, to) {
       if (!_stateController.isClosed) _stateController.add(to);
-      _onStateChanged(from, to);
     });
     // **把出帧口装到队列上**（§5.6）。
     //
@@ -194,16 +190,6 @@ class _SyncClient
     // 这不是双发：`sync.hello` 仍然只发一次，只是这次**有人等它的应答**。
     final frameId = _newId();
     final pending = _calls.register(frameId);
-    final written = await _sendFrameWritten({
-      'v': wireVersion,
-      't': 'req',
-      'id': frameId,
-      'box': encodeRequestEnvelope('sync.hello', _helloParams()),
-    });
-    if (!written) {
-      _calls.unregister(frameId);
-      return false;
-    }
     // 应答到了就收下 anchor。**不等它**（`_sendHello` 的调用方要的是"写出去了"，
     // 而 anchor 是顺带的）：`unawaited` + 显式忽略 future，
     // 让 `discarded_futures` 这条 lint 知道我们是故意的。
@@ -223,7 +209,15 @@ class _SyncClient
           // anchor 拿不到只是"这次不知道有没有更多"，不是错误。
           .catchError((_) => null),
     );
-    return true;
+    // 在首次 await 前接住断连错误，封箱期间也可能发生切后台或换网。
+    final written = await _sendFrameWritten({
+      'v': wireVersion,
+      't': 'req',
+      'id': frameId,
+      'box': encodeRequestEnvelope('sync.hello', _helloParams()),
+    });
+    if (!written) _calls.unregister(frameId);
+    return written;
   }
 
   /// 从 `sync.hello` 的应答里收下每个会话的 `hasMore`。
@@ -295,10 +289,7 @@ class _SyncClient
   Future<void> disconnect() async {
     if (_closed) return;
     _userDisconnected = true;
-    _cancelBackoff?.call();
-    _cancelBackoff = null;
-    _closeTransport();
-    _enterClosed();
+    _disconnect();
   }
 
   /// 用户主动断开过（UI 据此说"已按你的要求断开"）。
@@ -307,7 +298,7 @@ class _SyncClient
 
   @override
   Future<void> start() async {
-    if (_closed) return;
+    if (_closed || _appState == AppState.background) return;
     // 用户要离线：自动触发一律不动（手动恢复走 `reconnect()`）。
     if (_userDisconnected) return;
     // **终态不重连**：身份不被认（换票被拒）后，机器停在 `closed` 等上层重新配对
@@ -338,31 +329,25 @@ class _SyncClient
 
   @override
   Future<void> reconnect() async {
-    // **先收干净再建**：正在服务的连接必须断掉，否则新连接建起来会与它并存 ——
-    // 两套握手、两套 fc 计数器，服务端按设备只留一条（新的顶掉旧的），
-    // 本端却以为两条都活着。
-    _cancelBackoff?.call();
-    _cancelBackoff = null;
-    _closeTransport();
-    _enterClosed();
+    if (_closed || _lastConnectWasTerminal) return;
+    _disconnect();
     // 这是**用户的连接动作**：把"我要离线"那条意图清掉，否则下面 `start()` 会直接返回。
     _userDisconnected = false;
-    // `closed` 是终态，`start()` 会直接返回；恢复意图要显式回到起点。
-    // 但**终态失败（身份不被认）不复活**：那种情况该走重新配对。
-    if (_lastConnectWasTerminal) return;
     // **被占用要靠手动重试解开**：`reconnect()` 是用户动作（连接 sheet 的
     // 「重试连接」/ 切换电脑），所以这里清掉结论、照常重拨。
     _lastConnectBusy = false;
-    if (_machine.isAnyOf([ConnectionState.closed, ConnectionState.backoff])) {
-      _machine.to(ConnectionState.idle);
-    }
     _connectGaveUp = false;
     _backoff.reset();
     await _connect();
   }
 
   Future<void> _connect() async {
-    if (_closed) return;
+    if (_closed || _userDisconnected || _appState == AppState.background) {
+      return;
+    }
+    // 手动提前重试时，旧的退避计时器不应继续占用下一轮的取消句柄。
+    _cancelBackoff?.call();
+    _cancelBackoff = null;
     // **这一轮的代号**：拨号要跨 `await`，而"上一轮的收口 / 定时器 / 保持在途的
     // 拨号"都可能在这期间落地。过期的那一轮回来后**不许再动连接**
     // （否则就是"backoff → handshake"这种非法迁移，真机实测每轮重连都撞）。
@@ -401,8 +386,7 @@ class _SyncClient
 
     // 拨号回来了：这一轮仍是当前那一轮，才把流交出去并进握手态。
     //
-    // 过期的那一轮**什么都不做**：它的 socket 由拨号层自己收（下一次 `connect()`
-    // 开头的 `_disposeActive` 会关掉"当前活跃"的那条），这里绝不能去关整个传输 ——
+    // 过期的那一轮**什么都不做**：它的 socket 由拨号层自己收，这里绝不能去关整个传输 ——
     // 那会把**新一轮**刚赢下来的 socket 一起关掉（同一个 transport 实例）。
     if (_closed || attempt != _attemptSeq) return;
     _res.attachSubscription(
@@ -759,9 +743,11 @@ class _SyncClient
     if ('${wire['t']}' == 'req') _recordRequest('${wire['box'] ?? ''}');
     try {
       final box = await codec.sealFrame(wire, '${wire['box'] ?? ''}');
+      if (_closed || codec != _res.box) return false;
       _write(<String, Object?>{...wire, 'box': box});
       return true;
     } catch (error) {
+      if (_closed || codec != _res.box) return false;
       // 封箱失败（比如 nonce 绊线）：这一帧不发，并吵一声。
       _protocolFailure(
         error is ProtocolException
@@ -1452,6 +1438,7 @@ class _SyncClient
 
   @override
   Future<void> setAppState(AppState next) async {
+    if (_closed) return;
     final previous = _appState;
     _appState = next;
     // **心跳不在这里改**（2026-10-24）：它不分前后台（§9）。后台连接是否维持
@@ -1460,12 +1447,20 @@ class _SyncClient
     if (next == AppState.background) {
       // **先声明退到后台，再断开**：电脑侧的 `foreground` 档接管判据是"前台且已订阅"，
       // 声明过之后即使断开慢了一步，审批也不会继续推给一台已经退到后台的手机。
-      if (previous != next && _machine.acceptsBusinessFrames) {
+      if (previous == next) return;
+      if (_machine.acceptsBusinessFrames) {
+        final attempt = _attemptSeq;
         await _sendHello();
+        if (_closed || attempt != _attemptSeq) return;
+        // 快速切回前台时，先前那条后台声明已写出。补报前台，保留当前连接。
+        if (_appState == AppState.foreground) {
+          await _sendHello();
+          return;
+        }
       }
       // 切后台默认断开（§2.2）。**保活那条路不走这里**：起了前台服务时
       // `AppModel` 不会把 `background` 传下来（见 `_syncKeepAlive` 的三条判据）。
-      await _disconnect();
+      _disconnect();
     } else if (_machine.isAnyOf([
       ConnectionState.idle,
       ConnectionState.closed,
@@ -1505,41 +1500,21 @@ class _SyncClient
   // 状态与定时器
   // -------------------------------------------------------------------------
 
-  void _onStateChanged(ConnectionState from, ConnectionState to) {
-    // **终态不进退避**：身份不被认（`_lastConnectWasTerminal`）时，连接停在这里
-    // 等上层清凭据回配对页；自动退避只会每次都拿到同一个 401（议题 2）。
-    if (to == ConnectionState.closed && !_closed) {
-      // 收口 = 这一轮作废：在途的拨号回来后看到代号变了，就不会再动连接。
-      _attemptSeq += 1;
-    }
-    if (to == ConnectionState.closed &&
-        !_closed &&
-        !_lastConnectWasTerminal &&
-        !_lastConnectBusy) {
-      // 连接结束 → 进退避 → 到点且前台才重连（§2.2：只在 App 前台重连）。
-      _machine.to(ConnectionState.backoff);
-      // **失败太多次就给结论**：电脑关机 / 中转挂了时，无限重连意味着用户永远看着
-      // 一个转圈的东西，而没有任何结论（2026-10-15 真机反馈："我电脑关机了,
-      // 早上来了,手机一直重连,没有说重连多久连不上然后就停止"）。
-      //
-      // **结论之后是静默慢重试**（方案决策 7 的表）：到阈值只置一次「已给结论」，
-      // 重试间隔改成 60 s ± 20% —— 不再打扰用户（界面停在「连接不上」+ 手动重试），
-      // 但也不是再也不试。抖动与快退避同一处实现（`core/connection.dart`）。
-      if (_backoff.exhausted) _connectGaveUp = true;
-      final delay = _backoff.exhausted ? _backoff.nextSlow() : _backoff.next();
-      // 定时器也带上代号：到点时若已经有一轮在跑（例如回前台刚发起过一次），
-      // 它**不许**再发起第二轮 —— 两轮同时在飞，先回来的那条会把状态机推歪。
-      final scheduledFor = _attemptSeq;
-      _cancelBackoff = _schedule(() {
-        _cancelBackoff = null;
-        if (_closed || scheduledFor != _attemptSeq) return;
-        if (_appState != AppState.foreground) {
-          _machine.to(ConnectionState.idle);
-          return;
-        }
-        unawaited(_connect());
-      }, delay);
-    }
+  // 仅非主动断连走退避。见 .agents/notes/implemented/2026-12-18-mobile-lifecycle.md
+  void _scheduleRetry() {
+    _machine.to(ConnectionState.backoff);
+    if (_backoff.exhausted) _connectGaveUp = true;
+    final delay = _backoff.exhausted ? _backoff.nextSlow() : _backoff.next();
+    final scheduledFor = _attemptSeq;
+    _cancelBackoff = _schedule(() {
+      if (_closed ||
+          scheduledFor != _attemptSeq ||
+          _machine.state != ConnectionState.backoff) {
+        return;
+      }
+      _cancelBackoff = null;
+      unawaited(_connect());
+    }, delay);
   }
 
   void _startTicking() {
@@ -1547,11 +1522,6 @@ class _SyncClient
     // 心跳/半开判定也带代号：上一轮的 tick 若在收口的同时落地，
     // 它不许去收口**新一轮**（这正是真机上"每轮重连都撞 backoff→handshake"的一种来源）。
     final tickingFor = _attemptSeq;
-    // 判定周期取心跳的 1/4：够密，又不必为每次判定设一个精确到毫秒的闹钟。
-    final period = (_keepalive.halfOpenAfterMs ~/ (halfOpenPeriods * 4)).clamp(
-      10,
-      1 << 30,
-    );
     void run() {
       if (_closed || tickingFor != _attemptSeq) return;
       final action = _keepalive.tick(_now());
@@ -1588,10 +1558,10 @@ class _SyncClient
       // `await` 中途再调一次 `_enterClosed()`，把状态从 `connecting` 推到 `closed`，
       // 于是 `await` 回来后的 `to(handshake)` 变成非法迁移（实测就是这么红的）。
       if (_closed || _cancelTick == null) return;
-      _cancelTick = _schedule(run, period);
+      _cancelTick = _schedule(run, _keepalive.nextCheckInMs(_now()));
     }
 
-    _cancelTick = _schedule(run, period);
+    _cancelTick = _schedule(run, _keepalive.nextCheckInMs(_now()));
   }
 
   void _closeTransport() {
@@ -1603,7 +1573,7 @@ class _SyncClient
   /// **同步**（`_res.dispose()` 是同步的）：收口路径全在事件回调里，
   /// 中间多一个 `await` 窗口就会让退避起点漂移（见 `connection_resources.dart`
   /// 的 `dispose` 说明 —— 那条是被一条重连用例逼出来的）。
-  void _enterClosed() {
+  void _enterClosed({bool retry = true}) {
     _res.dispose();
     _cancelTick?.call();
     _cancelTick = null;
@@ -1622,15 +1592,22 @@ class _SyncClient
       ConnectionState.handshake,
       ConnectionState.serving,
     ])) {
+      _attemptSeq++;
       _machine.to(ConnectionState.closed);
+      if (_closed || _lastConnectWasTerminal || _lastConnectBusy) return;
+      if (retry && !_userDisconnected && _appState == AppState.foreground) {
+        _scheduleRetry();
+      } else {
+        _machine.to(ConnectionState.idle);
+      }
     }
   }
 
-  Future<void> _disconnect() async {
+  void _disconnect() {
     _cancelBackoff?.call();
     _cancelBackoff = null;
     _closeTransport();
-    _enterClosed();
+    _enterClosed(retry: false);
     if (_machine.isAnyOf([ConnectionState.closed, ConnectionState.backoff])) {
       _machine.to(ConnectionState.idle);
     }
@@ -1675,7 +1652,7 @@ class _SyncClient
 
   /// 上一次建连失败是否是**终态**（身份不被认，不再退避重连）。
   ///
-  /// 见 [_onStateChanged] 的守卫与 `SyncClientProbe.lastConnectWasTerminal`。
+  /// 见 [_enterClosed] 的守卫与 `SyncClientProbe.lastConnectWasTerminal`。
   /// 只在 [_connect] 的失败分支按 `clientAction == rePair` 置位，
   /// 握手成功（[_onEstablished]）时复位。
   bool _lastConnectWasTerminal = false;
@@ -1695,7 +1672,7 @@ class _SyncClient
   /// 于是永远连不上，而两端日志各自看起来都正常）。
   int _attemptSeq = 0;
 
-  /// 连续失败太多次、已经停止自动重连（见 `_onStateChanged`）。
+  /// 连续失败达到阈值，转为静默慢重试（见 [_scheduleRetry]）。
   ///
   /// 界面据此说「连接不上」并给手动重试；`start()` 会清掉它。
   /// **2026-10-30 起它不再"永久停"**：到阈值之后改为 60 s ± 20% 的**静默**慢重试

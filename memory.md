@@ -3,7 +3,22 @@
 > 快照 + 最近窗口，**覆盖更新**，不做流水追加。历史在 git 与 `.agents/notes/`；
 > 稳定命令与坑点在 `tools.md`；现状事实在 `docs/`。
 
-## 现在（2026-11-03）
+## 现在（2026-12-18）
+
+- **本机 App 0.2.13+9** 已合入四轮优化。保留多电脑并发连接、通知与保活、流式折叠和阅读冻结、即时显示待发消息、插件筛选、自定义更新与报错上报。切换电脑时重建聊天页，待发图片仅保存在当前电脑的页面内存中。
+
+- **启动与连接**　凭据和电脑列表只读一次安全存储，主题在首次拨号前恢复。主动断开即停重试，
+  过期拨号不能替换新连接。用时标签随页面可见性停走。详见 `implemented/2026-12-18-mobile-lifecycle.md`。
+
+- **聊天交互**　切会话从最新消息开始，输入焦点、待发图片和发送回执按会话隔离。连接面板实时跟随网络状态。
+  取舍与复现见 `implemented/2026-12-18-chat-session-switch.md`。
+
+- **手机性能**　长对话按需解析收口消息的文件链接。自动连接在所有已启动的候选失败时立即试下一条。
+  基准见 `app/test/benchmarks/mobile_latency.dart`，范围和取舍见 `implemented/2026-12-18-mobile-latency.md`。
+
+- **手机配对**：二维码中有公网明文地址时先提示风险并征得同意。身份确认后才发送配对码，收到回执即保存。
+  保存失败可原地重试，「完成」只负责启动连接。详见 `docs/subsystems/pairing-v2.md` §3、§5 和
+  `implemented/2026-12-18-pairing-boundaries.md`。原型只演示入口，实际配对在 Flutter 中验证。
 
 - **配对不再依赖中转（11-03 第六批，0.1.15）**：二维码载荷加 `lan`（`describeEndpoints` 的 direct 组，
   默认路由排第一）；监听面把升级请求 URL 交给 `accept`，`?pair=<offerId>&cand=<候选>` 命中就按配对候选
@@ -289,13 +304,13 @@
 | 命令 | 覆盖 |
 |---|---|
 | `node protocol/verify-{fixtures,loopback,vectors}.mjs` | 454 / 26 / 49 项 |
-| `node app/tools/verify-platform-boundary.mjs` | 694 项（25 条规则自检 + 160 个 Dart 文件） |
+| `node app/tools/verify-platform-boundary.mjs` | 平台边界规则及自检 |
 | `node app/tools/verify-rpc-single-caller.mjs` | `app/lib`（`wire/` 外）零 `call<` |
 | `node mock/proto/tools/verify-{icons.cjs,tool-paths.mjs}` | 图标集 / 24 个工具脚本无硬编码盘符 |
-| `cd app && flutter test` | 1649 项（约 1 分钟） |
-| `cd app && dart analyze --fatal-infos lib test integration_test` + `dart format` | 各 0 |
-| `cd connector && pnpm exec tsc --noEmit && pnpm build && pnpm test` | 类型 + 产物 + **831** 项 |
-| `cd relay && pnpm typecheck && node --test` | 类型 + **161** 条 |
+| `cd app && flutter test` | 全量测试与单独运行的性能基准见 `tools.md` |
+| `cd app && dart analyze --fatal-infos lib test integration_test` + `dart format` | 静态分析和代码格式 |
+| `cd connector && pnpm exec tsc --noEmit && pnpm build && pnpm test` | 类型 + 产物 + **845** 项 |
+| `cd relay && pnpm typecheck && node --test` | 类型 + **165** 条 |
 
 **改断言必须做一次变异校验**（故意破坏不变量，确认恰好那几条红，条数写进提交）。
 

@@ -32,9 +32,9 @@
 /// ## 与 `reverse: true` 的方向
 ///
 /// 我们的对话流是 `reverse: true`（进会话落在最新一条）。所以：
-/// - "到底" = `animateTo(maxScrollExtent)`（reverse 列表的**正最大**端是最旧）；
-/// - "到顶" = `animateTo(0)`（0 端是**最新**）。
-/// 两个方向都与直觉相反，所以按钮的 tooltip 不写"上/下"而写"最新/最早"，
+/// - "到底" = `animateTo(0)`（最新）；
+/// - "到顶" = `animateTo(maxScrollExtent)`（最早）。
+/// 按钮的 tooltip 写"最新/最早"，
 /// 图标也用"双箭头"而不是单箭头 —— 少一个需要用户在脑子里翻转的方向。
 library;
 

@@ -162,15 +162,16 @@ void main() {
       reason: '公网明文不能无条件放行',
     );
 
-    // 配对页与换票同源：两档都接上（配对页的确认卡就是公网那一档的同意书）。
+    // 配对页允许解析两档，公网明文在拨号之前另行征得同意。
     final page = _callTextOf(source, 'PairingPage(');
     expect(page, isNotNull, reason: '装配点应有 PairingPage(...) 调用');
     expect(page!.contains('allowInsecureLocal: true'), isTrue);
     expect(
       page.contains('allowInsecurePublic: true'),
       isTrue,
-      reason: '配对页把"明文、元数据可见"摆在确认卡上，点确认即同意',
+      reason: '配对页需要能解析公网明文地址，才能在连接前提示风险',
     );
+    expect(page.contains('onSave: _savePairing'), isTrue);
   });
 
   test('端点拨号结果与当前端点都接上了（漏接 = 设置页状态永远"还没试过"）', () {
@@ -240,6 +241,24 @@ void main() {
     );
   });
 
+  test('启动只取一次凭据与电脑列表，主题在首屏和拨号前恢复', () {
+    final boot = source
+        .split('Future<void> _boot() async {')
+        .last
+        .split('void _openPairing()')
+        .first;
+    expect(boot, contains('pairingStore.loadWithHosts()'));
+    expect(boot, isNot(contains('pairingStore.hosts()')));
+    final loaded = boot.indexOf('await app.loadUiState()');
+    final theme = boot.indexOf('app.uiState?.themeMode');
+    final ready = boot.indexOf('_booting = false');
+    final dial = boot.indexOf('await _startPaired(app)');
+    expect(loaded, isNonNegative);
+    expect(theme, greaterThan(loaded));
+    expect(ready, greaterThan(theme));
+    expect(dial, greaterThan(ready));
+  });
+
   test('根 State 挂着前后台态上报者（否则 setAppState 永远不被调用）', () {
     // **这条守的是一个真缺口**（2026-10-13 定位）：`setAppState` 在 `app/lib` 里
     // 没有任何产品调用点，客户端从构造起就以为自己在**前台** —— 心跳照走、
@@ -267,6 +286,11 @@ void main() {
     // 持有一个就会在换掉之后往旧的（已 close 的）上报 —— 无声的空转。
     final reporter = _callTextOf(source, 'AppStateReporter(');
     expect(reporter, isNotNull, reason: '装配点应有 AppStateReporter(...) 调用');
+    expect(
+      reporter,
+      contains('_credentials == null ? null'),
+      reason: '未配对时回前台不应启动占位传输',
+    );
     expect(
       reporter!.contains('_app?.client'),
       isTrue,

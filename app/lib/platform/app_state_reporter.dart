@@ -65,13 +65,20 @@ class AppStateReporter with WidgetsBindingObserver {
   /// **判据只有一处**（`AppModel.connectionForeground`），这里只负责问。
   final bool Function(AppLifecycleState state)? activeFor;
 
+  /// 新客户端默认前台。启动期间已切后台时，补报当前状态，避免短暂拨号。
+  /// packages/flutter/lib/src/scheduler/binding.dart:395
+  void syncBackground() {
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (state != null && !isForeground(state)) {
+      didChangeAppLifecycleState(state);
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     onState?.call(state);
     final client = _clientOf();
-    // 启动过程里还没有客户端：那一次无可上报。**这不是静默兜底** ——
-    // 客户端自己的初相就是 `foreground`，而移动端的冷启动必然在前台
-    // （引擎要附着到视图上才会走到这里），所以"跳过"与"报 foreground"等价。
+    // 未配对或尚未装配时没有可上报的连接。
     if (client == null) return;
     final foreground = activeFor?.call(state) ?? isForeground(state);
     unawaited(

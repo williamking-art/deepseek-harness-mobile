@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> 两档放行规则仍适用。配对页的确认时机与风险说明见 [配对边界](2026-12-18-pairing-boundaries.md)，该决定取代下文准入门槛第 2 条中的配对页部分。
+
 ## Problem
 
 `allowInsecureLocal` 一直绑在 `kDebugMode` 上（`main.dart` 两处）。后果比"调试方便"大得多：

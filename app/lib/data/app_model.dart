@@ -28,6 +28,7 @@ import 'package:flutter/foundation.dart'
 import '../core/app_update.dart';
 import '../core/connection.dart';
 import '../core/endpoint.dart';
+import '../core/error_log.dart';
 import '../core/errors.dart';
 import '../core/job.dart';
 import '../core/notify.dart';
@@ -155,9 +156,14 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
     this.onHostName,
     NotifyPort? notify,
     this.ownsNotifyLifecycle = true,
+    String noticeScope = '',
+    bool Function()? otherHostsKeepAlive,
+    this.errorLog,
   }) : _prefs = prefs,
        _readLocalItems = readLocalItems,
        _notify = notify,
+       _noticeScope = noticeScope,
+       _otherHostsKeepAlive = otherHostsKeepAlive,
        _initialEndpoints = List<Endpoint>.of(endpoints),
        _initialRememberedEndpointId = rememberedEndpointId,
        _initialHiddenEndpointIds = Set<String>.of(hiddenEndpointIds),
@@ -170,6 +176,33 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
 
   /// 是否拥有通知与保活的生命周期（单机时为 true，多电脑并发时由顶层统一管理）。
   final bool ownsNotifyLifecycle;
+
+  final String _noticeScope;
+  final bool Function()? _otherHostsKeepAlive;
+  bool _isActiveHost = true;
+
+  /// 当前这台主机是否正作为共享保活的判定源之一。
+  bool get wantsKeepAlive =>
+      !_appForeground &&
+      _notifyGranted == true &&
+      client.state == ConnectionState.serving;
+
+  /// 标记该主机是否就是当前界面正在显示的主机（多机并发时只有活跃主机会抑制对应会话通知）。
+  void setActiveHost(bool active) {
+    if (_isActiveHost == active) return;
+    _isActiveHost = active;
+    _syncNotices();
+  }
+
+  /// 供多机协同管理在兄弟主机退出或切换时重新同步共享保活状态。
+  void syncSharedKeepAlive() => unawaited(_syncKeepAlive());
+
+  /// 可选的诊断与报错收集器。
+  final ErrorLog? errorLog;
+
+  void _logDiagnostic(String category, Object error, [String? detail]) {
+    errorLog?.record(category: category, message: '$error', detail: detail);
+  }
 
   /// 冷启动读回本地条目的缝（不传 = 不读本地库）。
   final Future<List<StoredItem>> Function(String sid)? _readLocalItems;
@@ -215,6 +248,7 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
         _appUpdate = AppUpdate(current: kAppVersion, latest: '$res');
       }
     } on Object catch (error) {
+      _logDiagnostic('update', '检查更新失败：$error');
       _appUpdate = AppUpdate(
         current: kAppVersion,
         error: error is Exception
@@ -231,12 +265,12 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
   bool get allowPlaintextPublic => _allowPlaintextPublic;
   bool _allowPlaintextPublic;
 
-  /// 记住用户的这次确认（配对页确认卡 / 手填端点的勾选都会走到这里）。
+  /// 公网明文的同意记录成功写入后才更新内存，写入失败仍可重试。
   Future<void> setAllowPlaintextPublic(bool value) async {
     if (_allowPlaintextPublic == value) return;
-    _allowPlaintextPublic = value;
-    notifyListeners();
     await _prefs?.write('net.allow_plaintext_public', value ? '1' : '0');
+    _allowPlaintextPublic = value;
+    if (!_disposed) notifyListeners();
   }
 
   /// 通道客户端（连接 / 订阅 / 写操作的唯一 owner）。
@@ -510,8 +544,26 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
   Map<String, EndpointAttempt> get endpointAttempts => _endpointsBook.attempts;
 
   /// 记一次拨号结果（由传输层报事实，见 `EndpointBook`）。
-  void reportEndpointAttempt(Endpoint endpoint, EndpointAttempt attempt) =>
-      _endpointsBook.reportEndpointAttempt(endpoint, attempt);
+  void reportEndpointAttempt(Endpoint endpoint, EndpointAttempt attempt) {
+    _endpointsBook.reportEndpointAttempt(endpoint, attempt);
+    if (!attempt.ok && attempt.reason != null) {
+      final list = endpoints;
+      final allFailed =
+          list.isNotEmpty &&
+          list.every((e) => _endpointsBook.attemptOf(e)?.ok == false);
+      if (allFailed) {
+        final detail = [
+          for (final e in list)
+            '${e.url}: ${_endpointsBook.attemptOf(e)?.reason ?? '失败'}',
+        ].join('\n');
+        _logDiagnostic(
+          'conn',
+          '全部 ${list.length} 条端点拨号失败（最近：${attempt.reason}）',
+          detail,
+        );
+      }
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // 会话投影（`session.projections`，契约 §5.7）—— 一个方法打开全部只读面
@@ -1042,6 +1094,7 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
     if (_disposed || rows == null) return;
     client.commitSnapshot(reply.key);
     _mergeJobSnapshot(sid, rows);
+    _syncNotices();
     notifyListeners();
   }
 
@@ -1105,6 +1158,7 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
         _applyJobRow(row);
         _jobOutput.putIfAbsent(row.id, StringBuffer.new);
         _jobErrors.remove(row.id);
+        _syncNotices();
       case JobOutput(:final jobId, :final chunks, :final lossy):
         final buffer = _jobOutput.putIfAbsent(jobId, StringBuffer.new);
         for (final chunk in chunks) {
@@ -1118,6 +1172,7 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
         }
       case JobStatus(:final row):
         _applyJobRow(row);
+        _syncNotices();
       case JobError(:final jobId, :final message):
         _jobErrors[jobId] = message;
     }
@@ -1125,13 +1180,13 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
   }
 
   void _applyJobRow(JobRow row) {
-    // **帧上带了 sid 就按它归桶**（连接器盖的）：这是唯一可靠的归属信息，
-    // 猜的代价是"正在看的会话不显示 chip、别的会话凭空多一个"。
+    // **只认帧上带的 sid**（2026-11-24 用户报「工作流串会话」）。
     //
-    // 2026-10-15 之前的做法是 `_jobs.keys.last`（地图插入序）——用户先开 A 再开 B，
-    // B 里新起的任务被归到 A，于是**正在看的 B 看不到后台任务**。
-    // 只有老连接器（帧不带 sid）才退回"当前会话"，且只在它的桶已存在时归。
-    final targetSid = row.sid ?? _currentSid;
+    // 旧写法是 `row.sid ?? _currentSid`：帧上没 sid 时就归到"当前正在看的会话"。
+    // 那等于**拿界面焦点当归属**——别的会话里跑的任务会凭空出现在你正看的那条
+    // 会话里，切一次会话任务就搬一次家。归属只能来自连接器盖的 sid；
+    // 查不到桶就**不挂**（等下一次 `job.list` 把它带进正确的桶），宁可少显示也不串。
+    final targetSid = row.sid;
     if (targetSid != null && _jobs.containsKey(targetSid)) {
       final bucket = _jobs[targetSid]!;
       final index = bucket.indexWhere((j) => j.id == row.id);
@@ -1253,8 +1308,96 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
   Map<String, SessionSummary> _sessionIndex = const {};
 
   /// 当前会话的条目（只读快照；没打开会话时是空表）。
-  List<ChatItem> get items =>
-      _currentSid == null ? const [] : _storeOf(_currentSid!).items;
+  List<ChatItem> get items {
+    final sid = _currentSid;
+    if (sid == null) return const [];
+    final storeItems = _storeOf(sid).items;
+    final pending = _optimisticBySid[sid];
+    if (pending == null || pending.isEmpty) return storeItems;
+    final cached = _mergedCache[sid];
+    if (cached != null && identical(cached.storeSource, storeItems)) {
+      return cached.merged;
+    }
+    final merged = List<ChatItem>.unmodifiable([...storeItems, ...pending]);
+    _mergedCache[sid] = (storeSource: storeItems, merged: merged);
+    return merged;
+  }
+
+  final Map<String, List<MessageItem>> _optimisticBySid =
+      <String, List<MessageItem>>{};
+  final Map<String, ({List<ChatItem> storeSource, List<ChatItem> merged})>
+  _mergedCache = {};
+
+  /// 乐观追加一条本地发送中的用户消息，防止发消息后在回推前看似被吞掉。
+  void addOptimisticPrompt(
+    String sid, {
+    required String requestId,
+    required String text,
+    int attachmentCount = 0,
+    bool steering = false,
+    bool queued = false,
+  }) {
+    if (_disposed) return;
+    final storeItems = _storeOf(sid).items;
+    final pending = _optimisticBySid.putIfAbsent(sid, () => <MessageItem>[]);
+    final lastSeq = pending.isNotEmpty
+        ? pending.last.seq
+        : (storeItems.isNotEmpty ? storeItems.last.seq : 0);
+    pending.add(
+      MessageItem(
+        itemId: 'optimistic:$requestId',
+        seq: lastSeq + 1,
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
+        role: MessageRole.user,
+        text: text,
+        attachmentCount: attachmentCount,
+        steering: steering,
+        pending: true,
+        queued: queued,
+      ),
+    );
+    _mergedCache.remove(sid);
+    notifyListeners();
+  }
+
+  /// 发送失败时移除对应的乐观消息。
+  void removeOptimisticPrompt(String sid, String requestId) {
+    if (_disposed) return;
+    final pending = _optimisticBySid[sid];
+    if (pending == null || pending.isEmpty) return;
+    final targetId = 'optimistic:$requestId';
+    final before = pending.length;
+    pending.removeWhere((m) => m.itemId == targetId);
+    if (pending.isEmpty) _optimisticBySid.remove(sid);
+    if (pending.length != before) {
+      _mergedCache.remove(sid);
+      notifyListeners();
+    }
+  }
+
+  void _reconcileOptimistic(String sid, List<ChatItem> incoming) {
+    final pending = _optimisticBySid[sid];
+    if (pending == null || pending.isEmpty) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    pending.removeWhere((p) => nowMs - p.updatedAt > 120000);
+    for (final item in incoming) {
+      if (item is MessageItem &&
+          item.role == MessageRole.user &&
+          item.systemHint == null &&
+          !item.trigger) {
+        final idx = pending.indexWhere(
+          (p) =>
+              p.text.trim() == item.text.trim() &&
+              p.attachmentCount == item.attachmentCount,
+        );
+        if (idx != -1) {
+          pending.removeAt(idx);
+          _mergedCache.remove(sid);
+        }
+      }
+    }
+    if (pending.isEmpty) _optimisticBySid.remove(sid);
+  }
 
   /// 当前会话里**被改动过的文件**（右侧「文件」面板用）。
   ///
@@ -1469,6 +1612,17 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
   /// 连接状态（界面视图）。
   ConnectionStateView get connection => _connection;
 
+  /// 同一份实时说明供设置、连接面板和空会话使用。
+  ConnectionSummary get currentConnectionSummary => connectionSummary(
+    state: connection,
+    active: activeEndpoint,
+    endpoints: endpoints,
+    attemptOf: attemptOf,
+    hint: connectionHint,
+    detail: busyOccupant,
+    userDisconnected: userDisconnected,
+  );
+
   /// **用户主动断开了连接**（凭据仍在，随时能连回来）。
   ///
   /// 与"连不上"不是一回事：这是用户的意图，界面要如实说"已按你的要求断开"，
@@ -1518,33 +1672,26 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
   String? get connectionHint => _connectionHint;
   String? _connectionHint;
 
-  /// 本轮拨号的起点（进入 `connecting` 时盖一次）；`null` = 不在拨号。
-  DateTime? _dialStartedAt;
-  Timer? _hintTicker;
+  Timer? _hintTimer;
+  Timer? _slowHintTimer;
 
-  /// 起一次提示时钟（**每次进入 `connecting` 重置**：提示是"这一轮拨了多久"）。
+  // 文案仅有两个切换点，不必每半秒轮询。
   void _startHintClock() {
-    _dialStartedAt = DateTime.now();
-    _hintTicker?.cancel();
-    _setConnectionHint(null);
-    _hintTicker = Timer.periodic(
-      const Duration(milliseconds: 500),
-      (_) => _refreshConnectionHint(),
+    _stopHintClock();
+    _hintTimer = Timer(
+      connectionHintAfter,
+      () => _setConnectionHint(connectionHintAt(connectionHintAfter)),
+    );
+    _slowHintTimer = Timer(
+      slowConnectionHintAfter,
+      () => _setConnectionHint(connectionHintAt(slowConnectionHintAfter)),
     );
   }
 
   void _stopHintClock() {
-    _hintTicker?.cancel();
-    _hintTicker = null;
-    _dialStartedAt = null;
+    _hintTimer?.cancel();
+    _slowHintTimer?.cancel();
     _setConnectionHint(null);
-  }
-
-  void _refreshConnectionHint() {
-    final started = _dialStartedAt;
-    if (started == null || _disposed) return;
-    // 文案在 model 层（与 `connectionLabel` 同一处），这里只负责"什么时候换"。
-    _setConnectionHint(connectionHintAt(DateTime.now().difference(started)));
   }
 
   void _setConnectionHint(String? value) {
@@ -1763,11 +1910,13 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
     // ① 首帧还没读到设置时别闪；② **老连接器没有那个设置面**时的退路。
     // 读不到就保持默认的排队 —— 与 DSH 的默认一致，也不猜。
     final stored = await _prefs?.read(kSendModeKey);
+    if (_disposed) return;
     final restored = SendMode.fromWire(stored);
     if (restored != null) _sendMode = restored;
     // 其余本地偏好（工作步骤展示 / 性能与用量）：装配层已经用 `loadUiState()`
     // 在**首帧前**读过了；没装配这条缝时（单测）才退到旧的单键读法。
     if (_uiState == null) await _restorePreferences();
+    if (_disposed) return;
     notifyListeners();
     await client.start();
   }
@@ -2899,11 +3048,13 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
   Future<void> _answerFromNotification(NotifyApproval action) async {
     final sid = _sidOfPendingItem(action.itemId);
     if (sid == null) {
-      // 找不到那个待处理项（已答 / 会话不在列表里）：撤掉通知，什么都不答。
-      // 不猜一个 sid —— 答错会话比不答更糟。
+      // 找不到那个待处理项（已答 / 会话不在列表里）：
+      // 多电脑共享同一通知通道时，非拥有该条目的宿主绝不代为撤销兄弟主机的通知。
       final stale = noticeIdOf('approval:${action.itemId}');
-      _activeNotices.remove(stale);
-      await _notify?.cancel(stale);
+      if (ownsNotifyLifecycle || _activeNotices.containsKey(stale)) {
+        _activeNotices.remove(stale);
+        await _notify?.cancel(stale);
+      }
       return;
     }
     try {
@@ -2949,9 +3100,12 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
   /// 期望的通知集合 —— **完全从既有事实派生**。
   List<AttentionNotice> _desiredNotices() {
     final notices = <AttentionNotice>[];
+    final scope = _noticeScope.isEmpty ? '' : '$_noticeScope:';
     for (final session in _sessions) {
-      // 前台且正看着它 ⇒ 不提醒：结果就在眼前（与"完成绿点"同一条判据）。
-      if (_appForeground && session.sid == _currentSid) continue;
+      // 前台且正激活该电脑、且正看着该会话 ⇒ 不提醒：结果就在眼前（与"完成绿点"同一条判据）。
+      if (_appForeground && _isActiveHost && session.sid == _currentSid) {
+        continue;
+      }
       final title = session.displayTitle;
       for (final item in _storeOf(session.sid).items) {
         if (item is ApprovalItem && !item.decided) {
@@ -2965,26 +3119,6 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
               itemId: item.itemId,
               allowLabel: '允许一次',
               denyLabel: '拒绝',
-            ),
-          );
-        }
-        // 后台任务完成（官方 0.2.2 对齐）：带一行输出/状态摘要，按 job id 去重；
-        // 只在"刚完成 30 分钟内"提醒，避免每次启动把陈年任务全推一遍。
-        for (final job in _jobs[session.sid] ?? const <JobRow>[]) {
-          final finishedAt = job.finishedAt;
-          if (finishedAt == null || job.isLive) continue;
-          if (DateTime.now().millisecondsSinceEpoch - finishedAt > 30 * 60 * 1000) continue;
-          final detail = (job.detail ?? '').trim();
-          final summary = detail.isEmpty
-              ? (job.progress?.trim().isNotEmpty == true ? job.progress!.trim() : job.statusText)
-              : detail.split('\n').take(2).join(' ').trim();
-          notices.add(
-            AttentionNotice(
-              id: noticeIdOf('job:${job.id}'),
-              kind: NoticeKind.completed,
-              sid: session.sid,
-              title: '后台任务完成 · ${job.label}',
-              body: summary,
             ),
           );
         }
@@ -3004,10 +3138,34 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
           );
         }
       }
+      // 后台任务完成（官方 0.2.2 对齐）：按会话独立遍历任务，避免写在条目循环内重复 N 次。
+      for (final job in _jobs[session.sid] ?? const <JobRow>[]) {
+        final finishedAt = job.finishedAt;
+        if (finishedAt == null || job.isLive) continue;
+        if (DateTime.now().millisecondsSinceEpoch - finishedAt >
+            30 * 60 * 1000) {
+          continue;
+        }
+        final detail = (job.detail ?? '').trim();
+        final summary = detail.isEmpty
+            ? (job.progress?.trim().isNotEmpty == true
+                  ? job.progress!.trim()
+                  : job.statusText)
+            : detail.split('\n').take(2).join(' ').trim();
+        notices.add(
+          AttentionNotice(
+            id: noticeIdOf('job:$scope${job.id}'),
+            kind: NoticeKind.completed,
+            sid: session.sid,
+            title: '后台任务完成 · ${job.label}',
+            body: summary,
+          ),
+        );
+      }
       if (completionUnreadOf(session.sid)) {
         notices.add(
           AttentionNotice(
-            id: noticeIdOf('completed:${session.sid}'),
+            id: noticeIdOf('completed:$scope${session.sid}'),
             kind: NoticeKind.completed,
             sid: session.sid,
             title: '跑完了 · $title',
@@ -3049,11 +3207,15 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
     final port = _notify;
     if (port == null || _disposed) return;
     final status = await port.status();
+    if (_disposed) return;
     _notifyGranted = status.granted;
     final want =
         !_appForeground &&
         status.granted &&
         client.state == ConnectionState.serving;
+    final sharedWant =
+        want ||
+        (!ownsNotifyLifecycle && (_otherHostsKeepAlive?.call() ?? false));
     if (want && !status.keepAlive) {
       await port.startKeepAlive(
         title: 'DeepSeek Harness',
@@ -3061,11 +3223,12 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
         // （2026-10-24 真机实测，见 `docs/subsystems/notifications.md` §2）。
         text: '后台保活已开启',
       );
-    } else if (!want && status.keepAlive) {
+    } else if (!sharedWant && status.keepAlive) {
       await port.stopKeepAlive();
-      // 保活撤了而人还在后台 ⇒ 把连接**真的**断掉（否则服务没了、连接还在，
-      // 那是"看不见的长连接"，比断开更糟）。
-      if (!_appForeground) unawaited(client.setAppState(AppState.background));
+    }
+    if (!want && !_appForeground && !sharedWant) {
+      // 保活未开启且人还在后台 ⇒ 把当前未服务/失活连接同步为后台态
+      unawaited(client.setAppState(AppState.background));
     }
   }
 
@@ -3675,12 +3838,30 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
     notifyListeners();
   }
 
+  /// 用户主动清空某台电脑本地缓存后，同步清理内存中各会话条目缓存。
+  void clearLocalStoresInMemory({bool reconnectIfServing = false}) {
+    if (_disposed) return;
+    for (final store in _stores.values) {
+      store.replaceAll(const <ChatItem>[]);
+    }
+    _optimisticBySid.clear();
+    _mergedCache.clear();
+    _projectionFailures.clear();
+    _historyFailure.clear();
+    _setLiveTail(null);
+    notifyListeners();
+    if (reconnectIfServing && client.state == ConnectionState.serving) {
+      unawaited(client.reconnect());
+    }
+  }
+
   /// 记一次失败（与 `switchPermission` 同一条纪律：**兜住所有异常**，
   /// 不只 `ProtocolException`，别让形状不对 / 超时逃逸成未处理的异步错误）。
   void _recordError(String what, Object error) {
     _lastError = error is ProtocolException
         ? error
         : ProtocolException(ErrorCode.internal, '$what：$error');
+    _logDiagnostic('rpc', '$what：$error');
     if (!_disposed) notifyListeners();
   }
 
@@ -3804,7 +3985,9 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
           );
           items.addAll(projection.items);
         } on StateError catch (error) {
-          _projectionFailures[sid] = '${event.type}(seq=${event.seq})：$error';
+          final msg = '${event.type}(seq=${event.seq})：$error';
+          _projectionFailures[sid] = msg;
+          _logDiagnostic('projection', msg);
         }
       }
       if (items.isEmpty) return;
@@ -3854,6 +4037,7 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
       _lastError = null;
     } on ProtocolException catch (error) {
       _lastError = error;
+      _logDiagnostic('conn', '订阅/拉取会话 $sid 失败：${error.message}');
       if (!_disposed) notifyListeners();
     }
 
@@ -3865,6 +4049,7 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
       await _hostState.triggered(HostStateTrigger.openSession, sid: sid);
     } on ProtocolException catch (error) {
       _lastError = error;
+      _logDiagnostic('conn', '订阅/拉取会话 $sid 失败：${error.message}');
       if (!_disposed) notifyListeners();
     }
     // 换了会话就重判通知：切到的那个会话不该再有一条"等你处理"挂在通知栏里
@@ -3945,7 +4130,9 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
           );
           items.addAll(projected.items);
         } on StateError catch (error) {
-          _projectionFailures[sid] = '${event.type}(seq=${event.seq})：$error';
+          final msg = '${event.type}(seq=${event.seq})：$error';
+          _projectionFailures[sid] = msg;
+          _logDiagnostic('projection', msg);
         }
       }
       store.upsertAll(items);
@@ -4199,7 +4386,9 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
             items.add(projected);
           }
         } on StateError catch (error) {
-          _projectionFailures[sid] = '${event.type}(seq=${event.seq})：$error';
+          final msg = '${event.type}(seq=${event.seq})：$error';
+          _projectionFailures[sid] = msg;
+          _logDiagnostic('projection', msg);
         }
         // **交互信号与条目投影同源**：两者读同一个事件，于是"对话流里有一条审批"
         // 与"输入栏上有一张审批卡"不可能对不上。
@@ -4223,6 +4412,7 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
       } else {
         store.upsertAll(items);
       }
+      _reconcileOptimistic(sid, items);
       // **持久形态到了就把流式槽位清掉**（2026-10-31 真机：回复渲染两次）。
       //
       // 原来只赋值不清空，于是持久 `assistant/message` 落库后 UI 会**同时**画
@@ -4510,8 +4700,7 @@ class AppModel extends ChangeNotifier implements HostStateTarget {
     if (_disposed) return;
     _disposed = true;
     // 提示时钟随宿主一起走（它只是文案，但定时器必须收干净）。
-    _hintTicker?.cancel();
-    _hintTicker = null;
+    _stopHintClock();
     unawaited(_stateSub?.cancel());
     unawaited(_jobSub?.cancel());
     unawaited(_statusSub?.cancel());

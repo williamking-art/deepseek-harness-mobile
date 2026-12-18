@@ -79,14 +79,13 @@ class ItemDerivations {
   /// "failed results contribute nothing"），读取与未知工具不算。
   List<String> producedPathsOf(int? turn) {
     if (turn == null) return const <String>[];
-    return _pathsByTurn[turn] ?? const <String>[];
+    return _pathsByTurn(items())[turn] ?? const <String>[];
   }
 
   final SourceCache<Map<int, List<String>>> _pathsByTurnCache =
       SourceCache<Map<int, List<String>>>();
 
-  Map<int, List<String>> get _pathsByTurn {
-    final source = items();
+  Map<int, List<String>> _pathsByTurn(List<ChatItem> source) {
     return _pathsByTurnCache.read(source, () => _buildPathsByTurn(source));
   }
 
@@ -114,29 +113,30 @@ class ItemDerivations {
   ///
   /// 只在**收口那条助手正文**上给：桌面把提及限定在"这一轮收口的那条助手消息"
   /// （`ui-chat/src/client/chat/AssistantNodeView.tsx:19-27`）。
-  Map<String, String>? fileMentionsOf(ChatItem item) =>
-      _mentionTables[item.itemId];
+  // 按列表快照隔离，按需解析，见 .agents/notes/implemented/2026-12-18-mobile-latency.md
+  Map<String, String>? fileMentionsOf(ChatItem item) {
+    if (item is! MessageItem || item.role != MessageRole.assistant) return null;
+    final turn = item.turn;
+    if (turn == null) return null;
+    final source = items();
+    final closing = _closingAssistantCache.read(
+      source,
+      () => _buildClosingAssistant(source),
+    )[turn];
+    if (closing == null || closing.itemId != item.itemId) return null;
 
-  final SourceCache<Map<String, Map<String, String>>> _mentionTableCache =
-      SourceCache<Map<String, Map<String, String>>>();
-
-  Map<String, Map<String, String>> get _mentionTables =>
-      _mentionTableCache.read(items(), _buildMentionTables);
-
-  Map<String, Map<String, String>> _buildMentionTables() {
-    final byItem = <String, Map<String, String>>{};
-    for (final entry in _closingAssistantByTurn.entries) {
-      final item = entry.value;
-      if (item.text.isEmpty) continue;
-      final spans = resolveFileMentions(
-        item.text,
-        knownPaths: producedPathsOf(entry.key),
-      );
-      if (spans.isEmpty) continue;
-      byItem[item.itemId] = fileMentionTargets(spans);
-    }
-    return byItem;
+    // 只解析列表实际请求的收口正文。空结果也缓存，换快照时与路径表一起失效。
+    final tables = _mentionTableCache.read(source, () => {});
+    return tables.putIfAbsent(turn, () {
+      if (!closing.text.contains('`')) return null;
+      final paths = _pathsByTurn(source)[turn];
+      if (paths == null) return null;
+      final spans = resolveFileMentions(closing.text, knownPaths: paths);
+      return spans.isEmpty ? null : fileMentionTargets(spans);
+    });
   }
+
+  final _mentionTableCache = SourceCache<Map<int, Map<String, String>?>>();
 
   /// 每一轮**收口的那条助手正文**（`turn → 条目`）。
   ///
@@ -145,14 +145,6 @@ class ItemDerivations {
   /// 带正文的助手消息（桌面的 `tail.closing.finalNode`）。
   final SourceCache<Map<int, MessageItem>> _closingAssistantCache =
       SourceCache<Map<int, MessageItem>>();
-
-  Map<int, MessageItem> get _closingAssistantByTurn {
-    final source = items();
-    return _closingAssistantCache.read(
-      source,
-      () => _buildClosingAssistant(source),
-    );
-  }
 
   Map<int, MessageItem> _buildClosingAssistant(List<ChatItem> source) {
     final closed = <int>{};

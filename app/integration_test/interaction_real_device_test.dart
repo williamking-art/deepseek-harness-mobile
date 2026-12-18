@@ -283,6 +283,8 @@ void main() {
           allowInsecureLocal: true,
           onPaired: (result) async {
             captured = result;
+          },
+          onSave: (result) async {
             await pairingStore.save(
               PairedCredentials(
                 relayUrl: result.offer.relayUrl,
@@ -322,7 +324,7 @@ void main() {
     );
     expect(paired, isTrue, reason: '提交后应拿到回执；页面错误：${_errorText(tester)}');
 
-    // 第三段：点「完成」才落盘并建连（`onPaired` 在那一刻回调）。
+    // 第三段：此时已落盘，点「完成」才建连。
     await tester.ensureVisible(find.text('完成'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('完成'));
@@ -336,14 +338,6 @@ void main() {
     expect(captured, isNotNull, reason: '点"完成"之后 onPaired 必须回调');
     await tester.pumpAndSettle();
 
-    // **等凭据真的落进安全存储**，不能只看 `captured`：`onPaired` 在最开头就给它赋值，
-    // 而 `pairingStore.save` 是异步的（第一版就在这里竞态 —— `captured` 有值、
-    // 存储里还没有，于是后面每一步都建不起连）。
-    final landed = await _waitFor(
-      tester,
-      () async => (await pairingStore.load()) != null,
-    );
-    expect(landed, isTrue, reason: '凭据必须真的落进安全存储（flutter_secure_storage）');
     final credentials = await pairingStore.load();
     expect(credentials, isNotNull, reason: '凭据必须真的落进安全存储');
 

@@ -61,6 +61,7 @@ void main() {
       MaterialApp(
         theme: DshTheme.dark(),
         home: PairingPage(
+          onSave: (_) async {},
           onPaired: (_) async {},
           send: _refusingHttp,
           // v2 的传输缝是"给一条已带票的 URL 建连"：换票失败时它**不该**被调到。

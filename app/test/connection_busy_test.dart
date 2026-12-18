@@ -20,6 +20,9 @@ import 'package:dsh_mobile/core/job.dart';
 import 'package:dsh_mobile/core/sync_client.dart';
 import 'package:dsh_mobile/data/app_model.dart';
 import 'package:dsh_mobile/model/chat_item.dart';
+import 'package:dsh_mobile/theme/dsh_theme.dart';
+import 'package:dsh_mobile/ui/connection_actions_sheet.dart';
+import 'package:flutter/material.dart' hide ConnectionState;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fake_sync_client.dart';
@@ -47,7 +50,11 @@ class _BusyClient extends FakeSyncClient implements SyncClientProbe {
   Future<void> start() async {}
 
   @override
-  Future<void> reconnect() async {}
+  Future<void> reconnect() async {
+    reconnects++;
+  }
+
+  int reconnects = 0;
 
   @override
   Future<void> close() async => _states.close();
@@ -112,6 +119,65 @@ class _BusyClient extends FakeSyncClient implements SyncClientProbe {
 }
 
 void main() {
+  testWidgets('拨号提示在 2 秒、8 秒准时更新，离开连接中就取消', (tester) async {
+    final client = _BusyClient();
+    final app = AppModel(client: client);
+    addTearDown(app.dispose);
+    await app.start();
+    client.emit(ConnectionState.connecting);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1999));
+    expect(app.connectionHint, isNull);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(app.connectionHint, '正在连接…');
+    await tester.pump(const Duration(seconds: 6));
+    expect(app.connectionHint, contains('网络很慢'));
+    client.emit(ConnectionState.connecting);
+    await tester.pump();
+    expect(app.connectionHint, isNull);
+    client.emit(ConnectionState.backoff);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 9));
+    expect(app.connectionHint, isNull);
+  });
+
+  testWidgets('底部连接面板跟随占用状态更新，只有一个重试入口', (tester) async {
+    final client = _BusyClient();
+    final app = AppModel(client: client);
+    addTearDown(app.dispose);
+    await app.start();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: DshTheme.dark(),
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showConnectionActionsSheet(
+                context,
+                app: app,
+                onRePair: () {},
+                onReconnect: () => fail('占用时应走重试'),
+              ),
+              child: const Text('连接'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('重新连接'), findsOneWidget);
+    client.busy = true;
+    client.busyMessage = '另一部手机';
+    client.emit(ConnectionState.closed);
+    await tester.pumpAndSettle();
+    expect(find.text('另一部手机'), findsOneWidget);
+    expect(find.text('重新连接'), findsNothing);
+    await tester.tap(find.text('重试连接'));
+    await tester.pumpAndSettle();
+    expect(client.reconnects, 1);
+  });
+
   group('关闭理由的形状（契约 §4.1：`协议码` 或 `协议码 说明`）', () {
     test('按第一个空格切：码在前、说明在后', () {
       const reason = 'device/busy 我的手机';

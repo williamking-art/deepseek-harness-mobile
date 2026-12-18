@@ -16,6 +16,7 @@
 /// 在这里就能钉住。电脑侧那一半由 `test/support/fake_pc.dart` 说。
 library;
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dsh_mobile/core/crypto.dart';
@@ -238,6 +239,29 @@ void main() {
     expect(dialed, isFalse, reason: '没换到票就不该去升级（那必然是一个 401）');
   });
 
+  test('中转握手失败会取消订阅并关掉传输，关闭异常不覆盖握手原因', () async {
+    final transport = _BrokenHandshake();
+    await expectLater(
+      beginPairing(
+        offer: offer,
+        identity: identity,
+        deviceName: '我的手机',
+        send: _TicketRecorder().call,
+        transportFor: (_) => transport,
+        allowInsecureLocal: true,
+      ),
+      throwsA(
+        isA<TransportException>().having(
+          (e) => e.message,
+          'message',
+          contains('握手断开'),
+        ),
+      ),
+    );
+    expect(transport.events.hasListener, isFalse);
+    expect(transport.closeCount, 1);
+  });
+
   test('用户放弃：cancel 之后提交必失败，且电脑侧没收到秘密', () async {
     final http = _TicketRecorder();
     final chain = await begin(http: http);
@@ -271,6 +295,28 @@ void main() {
     code: offer.code,
     lanUrls: lan,
   );
+
+  test('即使候选地址由调用方直接构造，也不能在同意之前拨公网明文端点', () async {
+    final http = _TicketRecorder();
+    await expectLater(
+      beginPairing(
+        offer: offerWithLan(['ws://public.example:8790']),
+        identity: identity,
+        deviceName: '我的手机',
+        send: http.call,
+        transportFor: (_) => fail('不应尝试直连'),
+        allowInsecureLocal: true,
+      ),
+      throwsA(
+        isA<ProtocolException>().having(
+          (e) => e.code,
+          'code',
+          ErrorCode.badFrame,
+        ),
+      ),
+    );
+    expect(http.calls, isEmpty);
+  });
 
   test('局域网：有 lan 就先拨它，全程不换票，帧序列与中转那条完全一样', () async {
     final lan = offerWithLan(['ws://192.168.1.5:8790']);
@@ -428,4 +474,25 @@ class _DeadTransport implements ChannelTransport {
 
   @override
   Future<void> close() async {}
+}
+
+class _BrokenHandshake implements ChannelTransport {
+  final events = StreamController<TransportEvent>();
+  int closeCount = 0;
+
+  @override
+  Future<Stream<TransportEvent>> connect() async => events.stream;
+
+  @override
+  bool send(String line) {
+    events.add(const TransportClosed(reason: '握手断开'));
+    return true;
+  }
+
+  @override
+  Future<void> close() async {
+    closeCount++;
+    await events.close();
+    throw StateError('模拟关闭失败');
+  }
 }
